@@ -1,10 +1,14 @@
 use crate::core::{disk_optimizer, game_mode, gpu_manager, power_manager};
 use parking_lot::{Condvar, Mutex};
 use serde::Serialize;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sysinfo::System;
+
+/// Number of samples retained for the dashboard sparklines.
+const HISTORY_LEN: usize = 60;
 
 /// CPU and RAM are refreshed separately from expensive external queries.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -32,6 +36,16 @@ pub struct SystemStats {
     pub game_bar_on: Option<bool>,
     pub search_indexer_running: Option<bool>,
     pub settings_query_errors: Vec<String>,
+    /// Rolling telemetry kept out of diagnostics reports.
+    #[serde(skip)]
+    pub cpu_history: VecDeque<f32>,
+    #[serde(skip)]
+    pub ram_history: VecDeque<f32>,
+    #[serde(skip)]
+    pub gpu_history: VecDeque<f32>,
+    /// Lowercased executable names sampled with the slower GPU refresh.
+    #[serde(skip)]
+    pub running_process_names: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -118,6 +132,16 @@ pub fn run_monitor(stats: Arc<Mutex<SystemStats>>, control: Arc<MonitorControl>)
                     sys.refresh_processes(sysinfo::ProcessesToUpdate::All);
                     let mut next = SystemStats {
                         process_count: sys.processes().len(),
+                        running_process_names: sys
+                            .processes()
+                            .values()
+                            .map(|process| {
+                                crate::core::process_manager::normalize_exe_name(
+                                    &process.name().to_string_lossy(),
+                                )
+                            })
+                            .filter(|name| !name.is_empty())
+                            .collect(),
                         ..Default::default()
                     };
                     update_gpu(&mut next);
@@ -173,10 +197,13 @@ fn publish_native(stats: &mut SystemStats, next: SystemStats) {
     stats.ram_used_gb = next.ram_used_gb;
     stats.ram_total_gb = next.ram_total_gb;
     stats.ram_usage_percent = next.ram_usage_percent;
+    push_history(&mut stats.cpu_history, next.cpu_usage_total);
+    push_history(&mut stats.ram_history, next.ram_usage_percent);
 }
 
 fn publish_gpu(stats: &mut SystemStats, next: SystemStats) {
     stats.process_count = next.process_count;
+    stats.running_process_names = next.running_process_names;
     stats.gpu_available = next.gpu_available;
     stats.gpu_name = next.gpu_name;
     stats.gpu_driver = next.gpu_driver;
@@ -184,6 +211,11 @@ fn publish_gpu(stats: &mut SystemStats, next: SystemStats) {
     stats.gpu_temp = next.gpu_temp;
     stats.gpu_mem_used_mb = next.gpu_mem_used_mb;
     stats.gpu_mem_total_mb = next.gpu_mem_total_mb;
+    if next.gpu_available {
+        push_history(&mut stats.gpu_history, next.gpu_usage);
+    } else {
+        stats.gpu_history.clear();
+    }
 }
 
 fn publish_flags(stats: &mut SystemStats, next: SystemStats) {
@@ -194,6 +226,16 @@ fn publish_flags(stats: &mut SystemStats, next: SystemStats) {
     stats.search_indexer_running = next.search_indexer_running;
     stats.settings_query_errors = next.settings_query_errors;
     stats.flags_ready = next.flags_ready;
+}
+
+fn push_history(history: &mut VecDeque<f32>, sample: f32) {
+    if !sample.is_finite() {
+        return;
+    }
+    history.push_back(sample);
+    while history.len() > HISTORY_LEN {
+        history.pop_front();
+    }
 }
 
 fn update_native_stats(stats: &mut SystemStats, sys: &System) {
@@ -370,6 +412,9 @@ mod tests {
             gpu_name: "old adapter".to_string(),
             gpu_temp: 75.0,
             game_mode_on: Some(true),
+            cpu_history: VecDeque::from([5.0]),
+            ram_history: VecDeque::from([10.0]),
+            gpu_history: VecDeque::from([50.0]),
             ..Default::default()
         };
         publish_gpu(&mut stats, SystemStats::default());
@@ -378,6 +423,18 @@ mod tests {
         assert_eq!(stats.gpu_temp, 0.0);
         assert_eq!(stats.cpu_usage_total, 21.0);
         assert_eq!(stats.game_mode_on, Some(true));
+        assert!(stats.gpu_history.is_empty());
+        assert_eq!(stats.cpu_history, VecDeque::from([5.0]));
+        assert_eq!(stats.ram_history, VecDeque::from([10.0]));
+        publish_gpu(
+            &mut stats,
+            SystemStats {
+                gpu_available: true,
+                gpu_usage: 33.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(stats.gpu_history, VecDeque::from([33.0]));
         publish_flags(
             &mut stats,
             SystemStats {
@@ -399,6 +456,8 @@ mod tests {
         assert!(stats.flags_ready);
         assert_eq!(stats.settings_query_errors, ["query failed"]);
         assert_eq!(stats.cpu_usage_total, 42.0);
+        assert_eq!(stats.cpu_history, VecDeque::from([5.0, 42.0]));
+        assert_eq!(stats.ram_history, VecDeque::from([10.0, 0.0]));
     }
 
     #[test]

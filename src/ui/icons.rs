@@ -8,7 +8,8 @@ pub enum Icon {
     Sliders,
     Settings,
     Shield,
-    Memory,
+    Cpu,
+    Ram,
 }
 
 pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -55,8 +56,8 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::Sliders => {
             for (x, y) in [(4.0, 7.0), (10.0, 13.0), (16.0, 6.0)] {
-                line(&[(x, 3.0), (x, 17.0)]);
-                painter.circle_filled(point(x, y), 2.4, super::theme::SIDEBAR_BG);
+                line(&[(x, 3.0), (x, y - 2.4)]);
+                line(&[(x, y + 2.4), (x, 17.0)]);
                 painter.circle_stroke(point(x, y), 2.4, stroke);
             }
         }
@@ -83,17 +84,33 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             ]);
             line(&[(7.0, 10.0), (9.0, 12.0), (13.0, 8.0)]);
         }
-        Icon::Memory => {
+        Icon::Cpu => {
             painter.rect_stroke(
                 Rect::from_min_max(point(4.0, 4.0), point(16.0, 16.0)),
                 egui::Rounding::same(2.0),
                 stroke,
             );
+            painter.rect_stroke(
+                Rect::from_min_max(point(7.0, 7.0), point(13.0, 13.0)),
+                egui::Rounding::same(1.0),
+                stroke,
+            );
             for n in [6.0, 10.0, 14.0] {
-                line(&[(n, 1.0), (n, 4.0)]);
-                line(&[(n, 16.0), (n, 19.0)]);
-                line(&[(1.0, n), (4.0, n)]);
-                line(&[(16.0, n), (19.0, n)]);
+                line(&[(n, 1.5), (n, 4.0)]);
+                line(&[(n, 16.0), (n, 18.5)]);
+                line(&[(1.5, n), (4.0, n)]);
+                line(&[(16.0, n), (18.5, n)]);
+            }
+        }
+        Icon::Ram => {
+            painter.rect_stroke(
+                Rect::from_min_max(point(2.0, 6.0), point(18.0, 13.0)),
+                egui::Rounding::same(1.5),
+                stroke,
+            );
+            line(&[(9.0, 13.0), (9.0, 14.5), (11.0, 14.5), (11.0, 13.0)]);
+            for x in [4.0, 6.0, 14.0, 16.0] {
+                line(&[(x, 13.0), (x, 15.5)]);
             }
         }
     }

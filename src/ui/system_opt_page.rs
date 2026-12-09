@@ -3,12 +3,7 @@ use crate::app::{ActionTarget, GameAcceleratorApp};
 use crate::core::{disk_optimizer, game_mode, power_manager};
 
 pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
-    widgets::page_header(
-        ui,
-        "系统优化",
-        "查看当前系统设置，按需调整游戏模式与系统服务。",
-    );
-
+    let p = theme::current(ui.ctx());
     let snap = app.stats.lock().clone();
     let enabled = snap.flags_ready
         && !app.action_busy
@@ -21,8 +16,8 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             widgets::notice(
                 ui,
-                "此页的手动修改会持续生效。一键加速的临时设置，请在仪表盘停止并恢复。",
-                theme::ACCENT,
+                "此页的修改会直接写入 Windows 并持续生效。一键加速的临时设置，请在「性能概览」停止并恢复。",
+                p.accent,
             );
             ui.add_space(14.0);
 
@@ -31,9 +26,9 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     ui,
                     message,
                     if message.starts_with('✓') {
-                        theme::SUCCESS
+                        p.success
                     } else {
-                        theme::WARNING
+                        p.warning
                     },
                 );
                 ui.add_space(12.0);
@@ -44,13 +39,13 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     ui.label(
                         egui::RichText::new("正在读取当前系统设置…")
                             .size(12.0)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(p.text_secondary),
                     );
                 });
                 ui.add_space(12.0);
             }
             for error in &snap.settings_query_errors {
-                widgets::notice(ui, error, theme::WARNING);
+                widgets::notice(ui, error, p.warning);
                 ui.add_space(12.0);
             }
             if app.action_busy {
@@ -59,7 +54,7 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     ui.label(
                         egui::RichText::new("正在应用设置，请稍候…")
                             .size(12.0)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(p.text_secondary),
                     );
                 });
                 ui.add_space(12.0);
@@ -67,14 +62,14 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
             if app.session_active() {
                 widgets::notice(
                     ui,
-                    "当前加速会话正在管理电源和游戏模式，请先停止并恢复，再手动修改。",
-                    theme::WARNING,
+                    "当前加速会话正在管理电源和游戏模式，请先在「性能概览」停止并恢复，再手动修改。",
+                    p.warning,
                 );
                 ui.add_space(12.0);
             }
 
             ui.add_enabled_ui(enabled, |ui| {
-                theme::card_frame().show(ui, |ui| {
+                theme::card_frame(ui).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     widgets::section_header(ui, "游戏体验");
 
@@ -133,15 +128,15 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                 });
 
                 ui.add_space(14.0);
-                theme::card_frame().show(ui, |ui| {
+                theme::card_frame(ui).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     widgets::section_header(ui, "硬件与系统服务");
                     ui.horizontal_wrapped(|ui| {
-                        widgets::status_badge(ui, "需要管理员权限", theme::WARNING);
+                        widgets::status_badge(ui, "需要管理员权限", p.warning);
                         ui.label(
                             egui::RichText::new("请按实际需要调整")
                                 .size(12.0)
-                                .color(theme::TEXT_SECONDARY),
+                                .color(p.text_secondary),
                         );
                     });
                     ui.add_space(16.0);

@@ -3,17 +3,13 @@ use crate::app::{ActionTarget, GameAcceleratorApp};
 use crate::core::gpu_manager;
 
 pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
-    widgets::page_header(
-        ui,
-        "GPU 设置",
-        "查看显卡实时读数，为游戏选择 Windows 高性能显卡。",
-    );
+    let p = theme::current(ui.ctx());
     let snap = app.stats.lock().clone();
 
     egui::ScrollArea::vertical()
         .id_salt("gpu_preferences")
         .show(ui, |ui| {
-            theme::card_frame().show(ui, |ui| {
+            theme::card_frame(ui).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 widgets::section_header(ui, "显卡概览");
 
@@ -21,7 +17,7 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     ui.label(
                         egui::RichText::new("暂无 NVIDIA 监控读数")
                             .size(18.0)
-                            .color(theme::TEXT_PRIMARY),
+                            .color(p.text_primary),
                     );
                     ui.add_space(8.0);
                     ui.label(
@@ -29,7 +25,7 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                             "AMD / Intel 显卡或缺少 nvidia-smi 时，无法显示这里的实时数据。CPU 与内存监控仍可使用。",
                         )
                         .size(12.0)
-                        .color(theme::TEXT_SECONDARY),
+                        .color(p.text_secondary),
                     );
                 } else {
                     ui.horizontal_wrapped(|ui| {
@@ -41,9 +37,9 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                             })
                             .size(18.0)
                             .strong()
-                            .color(theme::TEXT_PRIMARY),
+                            .color(p.text_primary),
                         );
-                        widgets::status_badge(ui, "监控中", theme::SUCCESS);
+                        widgets::status_badge(ui, "监控中", p.success);
                     });
                     ui.add_space(6.0);
                     ui.label(
@@ -56,7 +52,7 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                             }
                         ))
                         .size(12.0)
-                        .color(theme::TEXT_SECONDARY),
+                        .color(p.text_secondary),
                     );
                     ui.add_space(18.0);
 
@@ -87,14 +83,14 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                                 snap.gpu_mem_used_mb, snap.gpu_mem_total_mb
                             ))
                             .size(12.0)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(p.text_secondary),
                         );
                     }
                 }
             });
 
             ui.add_space(14.0);
-            theme::card_frame().show(ui, |ui| {
+            theme::card_frame(ui).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 widgets::section_header(ui, "游戏显卡偏好");
                 ui.label(
@@ -102,17 +98,19 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                         "优先使用 Windows 识别的高性能显卡。请填写实际存在的游戏 EXE 完整路径。",
                     )
                     .size(12.0)
-                    .color(theme::TEXT_SECONDARY),
+                    .color(p.text_secondary),
                 );
                 ui.add_space(14.0);
                 ui.label(
                     egui::RichText::new("游戏 EXE 完整路径")
                         .size(14.0)
-                        .color(theme::TEXT_PRIMARY),
+                        .color(p.text_primary),
                 );
                 ui.add_space(8.0);
 
-                let mut game = app.config.selected_game.clone().unwrap_or_default();
+                // The GPU preference always binds to its own path field so a
+                // preset filename is never submitted as a registry value.
+                let mut game = app.config.gpu_game_exe_path.clone().unwrap_or_default();
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut game)
@@ -121,7 +119,7 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     )
                     .changed()
                 {
-                    app.config.selected_game = if game.trim().is_empty() {
+                    app.config.gpu_game_exe_path = if game.trim().is_empty() {
                         None
                     } else {
                         Some(game)
@@ -133,18 +131,18 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                         "预设中的文件名只用于识别进程。设置显卡偏好需要完整路径，并在设置后重新启动游戏。",
                     )
                     .size(12.0)
-                    .color(theme::TEXT_SECONDARY),
+                    .color(p.text_secondary),
                 );
                 ui.add_space(16.0);
 
                 if ui
                     .add_enabled(
                         !app.action_busy && !app.is_boosting && !app.is_restoring,
-                        theme::primary_button("设为高性能显卡"),
+                        theme::primary_button(ui, "设为高性能显卡"),
                     )
                     .clicked()
                 {
-                    let game = app.config.selected_game.clone().unwrap_or_default();
+                    let game = app.config.gpu_game_exe_path.clone().unwrap_or_default();
                     app.save_config();
                     app.start_action(ActionTarget::Gpu, move || {
                         gpu_manager::force_discrete_gpu_for_game(&game)
@@ -158,7 +156,7 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                         ui.label(
                             egui::RichText::new("正在应用设置，请稍候…")
                                 .size(12.0)
-                                .color(theme::TEXT_SECONDARY),
+                                .color(p.text_secondary),
                         );
                     });
                 }
@@ -168,29 +166,29 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                         ui,
                         message,
                         if message.starts_with('✓') {
-                            theme::SUCCESS
+                            p.success
                         } else {
-                            theme::WARNING
+                            p.warning
                         },
                     );
                 }
             });
 
             ui.add_space(14.0);
-            theme::card_frame().show(ui, |ui| {
+            theme::card_frame(ui).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 widgets::section_header(ui, "驱动偏好");
                 ui.label(
                     egui::RichText::new("NVIDIA 控制面板")
                         .size(14.0)
                         .strong()
-                        .color(theme::TEXT_PRIMARY),
+                        .color(p.text_primary),
                 );
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new("管理 3D 设置  →  程序设置  →  选择游戏")
                         .size(12.0)
-                        .color(theme::ACCENT),
+                        .color(p.accent),
                 );
                 ui.add_space(8.0);
                 ui.label(
@@ -198,7 +196,7 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                         "可在这里按游戏调整电源管理模式。可用选项与支持情况取决于显卡和驱动版本。",
                     )
                     .size(12.0)
-                    .color(theme::TEXT_SECONDARY),
+                    .color(p.text_secondary),
                 );
             });
             ui.add_space(4.0);
@@ -206,8 +204,9 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
 }
 
 fn gpu_metric(ui: &mut egui::Ui, value: &str, label: &str) {
+    let p = theme::current(ui.ctx());
     egui::Frame::none()
-        .fill(theme::SURFACE)
+        .fill(p.surface)
         .rounding(egui::Rounding::same(12.0))
         .inner_margin(egui::Margin::same(14.0))
         .show(ui, |ui| {
@@ -216,13 +215,13 @@ fn gpu_metric(ui: &mut egui::Ui, value: &str, label: &str) {
                 egui::RichText::new(value)
                     .size(26.0)
                     .strong()
-                    .color(theme::TEXT_PRIMARY),
+                    .color(p.text_primary),
             );
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(label)
                     .size(12.0)
-                    .color(theme::TEXT_SECONDARY),
+                    .color(p.text_secondary),
             );
         });
 }

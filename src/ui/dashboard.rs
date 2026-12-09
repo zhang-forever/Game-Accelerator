@@ -2,236 +2,572 @@ use super::{
     icons::{self, Icon},
     theme, widgets,
 };
-use crate::app::{GameAcceleratorApp, Page};
+use crate::app::{game_display_name, GameAcceleratorApp, Page};
+use crate::monitor::SystemStats;
+use egui::Color32;
+use std::collections::VecDeque;
 
 pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
-    widgets::page_header(
-        ui,
-        "性能概览",
-        "为下一场对局做好准备，随时查看电脑的资源状态。",
-    );
-    egui::ScrollArea::vertical().id_salt("overview_content").auto_shrink([false,false]).show(ui, |ui| {
-        session_card(app,ui);
-        ui.add_space(18.0);
-        let stats=app.stats.lock().clone();
-        ui.columns(4, |cols| {
-            widgets::metric_card(&mut cols[0],"CPU", &format!("{:.0}%",stats.cpu_usage_total),&format!("{} 核心 · {} 线程",stats.cpu_cores,stats.cpu_threads),Some(stats.cpu_usage_total),Icon::Memory);
-            widgets::metric_card(&mut cols[1],"内存",&format!("{:.1} GB",stats.ram_used_gb),&format!("共 {:.0} GB · {:.0}% 已用",stats.ram_total_gb,stats.ram_usage_percent),Some(stats.ram_usage_percent),Icon::Memory);
-            widgets::metric_card(&mut cols[2],"显卡",&if stats.gpu_available{format!("{:.0}%",stats.gpu_usage)}else{"—".to_string()},&if stats.gpu_available && stats.gpu_temp > 0.0{format!("{:.0}°C · NVIDIA",stats.gpu_temp)}else{"暂无温度读数".to_string()},stats.gpu_available.then_some(stats.gpu_usage),Icon::Gpu);
-            widgets::metric_card(&mut cols[3],"运行进程",&stats.process_count.to_string(),"可在进程管理中查看",None,Icon::Processes);
+    egui::ScrollArea::vertical()
+        .id_salt("overview_content")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let stats = app.stats.lock().clone();
+            session_card(app, &stats, ui);
+            ui.add_space(10.0);
+            metric_row(app, &stats, ui);
+            ui.add_space(10.0);
+            ui.columns(2, |cols| {
+                telemetry_card(&stats, &mut cols[0]);
+                system_status_card(app, &stats, &mut cols[1]);
+            });
         });
-        ui.add_space(18.0);
-        ui.columns(2, |cols| {
-            let width=cols[0].available_width();
-            theme::card_frame().show(&mut cols[0], |ui| {
-                ui.set_min_width((width-36.0).max(10.0));
-                widgets::section_header(ui,"CPU 线程负载");
-                ui.label(egui::RichText::new(&stats.cpu_name).size(11.5).color(theme::TEXT_DIM));
-                ui.add_space(10.0);
-                if stats.cpu_usage_per_core.is_empty(){ui.label("正在采集资源信息…");}
-                egui::ScrollArea::vertical().id_salt("thread_loads").max_height(205.0).show(ui, |ui| {
+}
+
+fn mix(base: Color32, tint: Color32, amount: f32) -> Color32 {
+    let amount = amount.clamp(0.0, 1.0);
+    let channel =
+        |base: u8, tint: u8| (base as f32 * (1.0 - amount) + tint as f32 * amount).round() as u8;
+    Color32::from_rgb(
+        channel(base.r(), tint.r()),
+        channel(base.g(), tint.g()),
+        channel(base.b(), tint.b()),
+    )
+}
+
+fn session_card(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mut egui::Ui) {
+    let p = theme::current(ui.ctx());
+    let active = app.session_active();
+    let busy = app.is_boosting || app.is_restoring || app.action_busy || app.process_refresh_busy;
+    let width = ui.available_width();
+    egui::Frame::none()
+        .fill(if active {
+            mix(p.hero_bg, p.success, 0.10)
+        } else {
+            mix(p.hero_bg, p.accent, 0.04)
+        })
+        .rounding(egui::Rounding::same(18.0))
+        .stroke(egui::Stroke::new(
+            1.0,
+            if active {
+                p.success.gamma_multiply(0.6)
+            } else {
+                p.hero_border
+            },
+        ))
+        .inner_margin(egui::Margin::same(14.0))
+        .show(ui, |ui| {
+            ui.set_min_width((width - 28.0).max(10.0));
+            ui.horizontal(|ui| {
+                let text_width = (ui.available_width() - 214.0).max(200.0);
+                ui.vertical(|ui| {
+                    ui.set_width(text_width);
+                    ui.set_max_width(text_width);
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.horizontal_wrapped(|ui| {
+                        icons::show(
+                            ui,
+                            Icon::Shield,
+                            16.0,
+                            if active { p.success } else { p.accent },
+                        );
+                        let (status, color) = if app.is_restoring {
+                            ("正在恢复".to_string(), p.warning)
+                        } else if app.is_boosting {
+                            ("准备中…".to_string(), p.accent)
+                        } else if active {
+                            (
+                                format!("加速中 · {}", app.session_elapsed_label()),
+                                p.success,
+                            )
+                        } else {
+                            ("游戏准备".to_string(), p.accent)
+                        };
+                        widgets::status_badge(ui, &status, color);
+                        if let Some(game) = app
+                            .config
+                            .selected_game
+                            .as_deref()
+                            .filter(|game| !game.trim().is_empty())
+                        {
+                            let name = game_display_name(game);
+                            let running = stats
+                                .running_process_names
+                                .contains(&crate::core::process_manager::normalize_exe_name(game));
+                            let (text, color) = if running {
+                                (format!("● 检测到 {} 运行中", name), p.success)
+                            } else {
+                                (format!("○ 等待 {} 启动", name), p.text_dim)
+                            };
+                            widgets::status_badge(ui, &text, color);
+                        }
+                    });
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(if app.is_restoring {
+                            "正在恢复原设置"
+                        } else if app.is_boosting {
+                            "正在准备游戏会话"
+                        } else if active {
+                            "专注你的下一场对局"
+                        } else {
+                            "准备好，开始游戏"
+                        })
+                        .size(20.0)
+                        .strong()
+                        .color(p.text_primary),
+                    );
+                    ui.label(
+                        egui::RichText::new("调整电源和游戏模式，保留游戏、反作弊及语音进程。")
+                            .size(12.0)
+                            .color(p.text_secondary),
+                    );
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for (name, exe) in [
+                            ("无畏契约", "VALORANT-Win64-Shipping.exe"),
+                            ("英雄联盟", "League of Legends.exe"),
+                            ("穿越火线", "crossfire.exe"),
+                        ] {
+                            let selected =
+                                app.config.selected_game.as_deref().is_some_and(|game| {
+                                    crate::core::process_manager::normalize_exe_name(game)
+                                        == crate::core::process_manager::normalize_exe_name(exe)
+                                });
+                            if preset_pill(ui, name, selected, !busy && !active) && !selected {
+                                app.config.select_competitive_game(exe);
+                                app.save_config();
+                            }
+                        }
+                    });
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let cleanup = if app.config.kill_background_processes {
+                            format!("后台清理: {} 项", app.config.blacklist.len())
+                        } else {
+                            "后台清理: 关闭".to_string()
+                        };
+                        for (enabled, label) in [
+                            (app.config.enable_high_perf_power, "高性能电源"),
+                            (app.config.enable_game_mode, "游戏模式"),
+                            (app.config.kill_background_processes, cleanup.as_str()),
+                        ] {
+                            widgets::status_badge(
+                                ui,
+                                label,
+                                if enabled { p.success } else { p.text_dim },
+                            );
+                        }
+                    });
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.set_min_width(200.0);
+                        if active {
+                            if ui
+                                .add_enabled(
+                                    !busy,
+                                    theme::primary_button(ui, "停止加速")
+                                        .min_size(egui::vec2(186.0, 44.0)),
+                                )
+                                .clicked()
+                            {
+                                app.restore_boost();
+                            }
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new("停止并恢复原设置")
+                                    .size(11.0)
+                                    .color(p.text_secondary),
+                            );
+                        } else {
+                            if ui
+                                .add_enabled(
+                                    !busy,
+                                    theme::primary_button(ui, "启动加速")
+                                        .min_size(egui::vec2(186.0, 44.0)),
+                                )
+                                .clicked()
+                            {
+                                app.start_boost();
+                            }
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new("游戏结束后停止并恢复")
+                                    .size(11.0)
+                                    .color(p.text_dim),
+                            );
+                        }
+                    });
+                });
+            });
+            if let Some(result) = &app.boost_result {
+                ui.add_space(6.0);
+                for message in &result.messages {
+                    ui.label(
+                        egui::RichText::new(message)
+                            .size(11.5)
+                            .color(p.text_secondary),
+                    );
+                }
+                for error in &result.errors {
+                    ui.label(egui::RichText::new(error).size(11.5).color(p.warning));
+                }
+                if let Some(time) = &app.last_boost_time {
+                    ui.label(
+                        egui::RichText::new(format!("上次操作 · {time}"))
+                            .size(10.5)
+                            .color(p.text_dim),
+                    );
+                }
+            }
+        });
+}
+
+fn preset_pill(ui: &mut egui::Ui, name: &str, selected: bool, enabled: bool) -> bool {
+    let p = theme::current(ui.ctx());
+    let button = egui::Button::new(egui::RichText::new(name).size(12.0).color(if selected {
+        p.accent
+    } else {
+        p.text_secondary
+    }))
+    .fill(if selected { p.accent_bg } else { p.surface })
+    .stroke(egui::Stroke::new(
+        1.0,
+        if selected { p.accent } else { p.card_border },
+    ))
+    .rounding(egui::Rounding::same(7.0))
+    .min_size(egui::vec2(84.0, 28.0));
+    ui.add_enabled(enabled, button).clicked()
+}
+
+fn metric_row(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mut egui::Ui) {
+    ui.columns(4, |cols| {
+        let _ = widgets::metric_card(
+            &mut cols[0],
+            "CPU",
+            &format!("{:.0}%", stats.cpu_usage_total),
+            &format!("{} 核心 · {} 线程", stats.cpu_cores, stats.cpu_threads),
+            Some(stats.cpu_usage_total),
+            Icon::Cpu,
+        );
+        let _ = widgets::metric_card(
+            &mut cols[1],
+            "内存",
+            &format!("{:.1} GB", stats.ram_used_gb),
+            &format!(
+                "共 {:.0} GB · {:.0}% 已用",
+                stats.ram_total_gb, stats.ram_usage_percent
+            ),
+            Some(stats.ram_usage_percent),
+            Icon::Ram,
+        );
+        let _ = widgets::metric_card(
+            &mut cols[2],
+            "显卡",
+            &if stats.gpu_available {
+                format!("{:.0}%", stats.gpu_usage)
+            } else {
+                "—".to_string()
+            },
+            &if stats.gpu_available && stats.gpu_temp > 0.0 {
+                format!("{:.0}°C · NVIDIA", stats.gpu_temp)
+            } else {
+                "暂无温度读数".to_string()
+            },
+            stats.gpu_available.then_some(stats.gpu_usage),
+            Icon::Gpu,
+        );
+        if widgets::metric_card(
+            &mut cols[3],
+            "运行进程",
+            &stats.process_count.to_string(),
+            "点击管理进程 →",
+            None,
+            Icon::Processes,
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+        {
+            app.current_page = Page::Process;
+        }
+    });
+}
+
+fn telemetry_card(stats: &SystemStats, ui: &mut egui::Ui) {
+    let p = theme::current(ui.ctx());
+    let width = ui.available_width();
+    let tab_id = egui::Id::new("dashboard_telemetry_tab");
+    let mut curves = ui.data(|data| data.get_temp::<bool>(tab_id).unwrap_or(true));
+
+    theme::card_frame(ui).show(ui, |ui| {
+        ui.set_min_width((width - 32.0).max(10.0));
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.label(
+            egui::RichText::new("实时负载趋势 / CPU 核心")
+                .size(15.0)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if tab_pill(ui, "实时曲线", curves) {
+                curves = true;
+                ui.data_mut(|data| data.insert_temp(tab_id, curves));
+            }
+            if tab_pill(ui, "线程负载", !curves) {
+                curves = false;
+                ui.data_mut(|data| data.insert_temp(tab_id, curves));
+            }
+        });
+        ui.add_space(2.0);
+        if curves {
+            series_row(
+                ui,
+                "CPU",
+                &stats.cpu_history,
+                stats.cpu_usage_total,
+                p.chart,
+            );
+            series_row(
+                ui,
+                "内存",
+                &stats.ram_history,
+                stats.ram_usage_percent,
+                p.success,
+            );
+            if stats.gpu_available {
+                series_row(ui, "显卡", &stats.gpu_history, stats.gpu_usage, p.warning);
+            }
+        } else {
+            ui.label(
+                egui::RichText::new(&stats.cpu_name)
+                    .size(11.0)
+                    .color(p.text_dim),
+            );
+            egui::ScrollArea::vertical()
+                .id_salt("thread_loads")
+                .max_height(196.0)
+                .show(ui, |ui| {
+                    if stats.cpu_usage_per_core.is_empty() {
+                        ui.label(
+                            egui::RichText::new("正在采集资源信息…")
+                                .size(12.0)
+                                .color(p.text_secondary),
+                        );
+                    }
                     for (row, usages) in stats.cpu_usage_per_core.chunks(2).enumerate() {
                         ui.columns(2, |columns| {
                             for (column, percent) in usages.iter().enumerate() {
                                 let ui = &mut columns[column];
                                 let width = ui.available_width();
-                                egui::Frame::none().fill(theme::SURFACE).rounding(egui::Rounding::same(8.0))
-                                    .inner_margin(egui::Margin::same(8.0)).show(ui, |ui| {
+                                egui::Frame::none()
+                                    .fill(p.surface)
+                                    .rounding(egui::Rounding::same(8.0))
+                                    .inner_margin(egui::Margin::same(8.0))
+                                    .show(ui, |ui| {
                                         ui.set_min_width((width - 16.0).max(30.0));
                                         ui.spacing_mut().item_spacing.y = 4.0;
                                         ui.horizontal(|ui| {
-                                            ui.label(egui::RichText::new(format!("线程 {:02}", row * 2 + column + 1)).size(11.0).color(theme::TEXT_SECONDARY));
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                ui.label(egui::RichText::new(format!("{percent:.0}%")).size(12.0).strong().color(theme::gauge_color(*percent)));
-                                            });
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "线程 {:02}",
+                                                    row * 2 + column + 1
+                                                ))
+                                                .size(11.0)
+                                                .color(p.text_secondary),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{percent:.0}%"
+                                                        ))
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(theme::gauge_color(ui, *percent)),
+                                                    );
+                                                },
+                                            );
                                         });
-                                        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 3.0), egui::Sense::hover());
-                                        ui.painter().rect_filled(rect, egui::Rounding::same(2.0), theme::CARD_BG);
-                                        ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * (*percent / 100.0).clamp(0.0, 1.0), 3.0)), egui::Rounding::same(2.0), theme::gauge_color(*percent));
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(ui.available_width(), 3.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            egui::Rounding::same(2.0),
+                                            p.card_bg,
+                                        );
+                                        ui.painter().rect_filled(
+                                            egui::Rect::from_min_size(
+                                                rect.min,
+                                                egui::vec2(
+                                                    rect.width()
+                                                        * (*percent / 100.0).clamp(0.0, 1.0),
+                                                    3.0,
+                                                ),
+                                            ),
+                                            egui::Rounding::same(2.0),
+                                            theme::gauge_color(ui, *percent),
+                                        );
                                     });
                             }
                         });
                         ui.add_space(4.0);
                     }
                 });
-            });
-            let width=cols[1].available_width();
-            theme::card_frame().show(&mut cols[1], |ui| {
-                ui.set_min_width((width-36.0).max(10.0));
-                widgets::section_header(ui,"内存与显卡");
-                ui.label(egui::RichText::new(if stats.gpu_name.is_empty(){"等待显卡信息"}else{&stats.gpu_name}).size(11.5).color(theme::TEXT_DIM));
-                ui.add_space(12.0);
-                widgets::gauge_row(ui,"内存",stats.ram_usage_percent);
-                ui.label(egui::RichText::new(format!("{:.1} / {:.1} GB",stats.ram_used_gb,stats.ram_total_gb)).size(11.0).color(theme::TEXT_DIM));
-                ui.add_space(10.0);
-                if stats.gpu_available {
-                    widgets::gauge_row(ui,"显存",stats.gpu_mem_used_mb as f32/stats.gpu_mem_total_mb as f32*100.0);
-                    ui.label(egui::RichText::new(format!("{} / {} MB",stats.gpu_mem_used_mb,stats.gpu_mem_total_mb)).size(11.0).color(theme::TEXT_DIM));
-                } else {ui.label(egui::RichText::new("当前没有 GPU 监控读数").size(12.0).color(theme::TEXT_SECONDARY));}
-                ui.add_space(12.0);
-                if ui.add(theme::secondary_button("查看进程管理")).clicked(){app.current_page=Page::Process;}
-            });
-        });
+        }
     });
 }
 
-fn session_card(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
+fn series_row(ui: &mut egui::Ui, label: &str, samples: &VecDeque<f32>, value: f32, color: Color32) {
+    let p = theme::current(ui.ctx());
+    ui.spacing_mut().item_spacing.y = 2.0;
+    let peak = samples
+        .iter()
+        .copied()
+        .filter(|sample| sample.is_finite())
+        .fold(0.0_f32, f32::max);
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(label)
+                .size(11.5)
+                .color(p.text_secondary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new(format!("{value:.0}%"))
+                    .size(11.5)
+                    .strong()
+                    .color(color),
+            );
+            ui.label(
+                egui::RichText::new(format!("峰值 {peak:.0}%"))
+                    .size(10.5)
+                    .color(p.text_dim),
+            );
+        });
+    });
+    widgets::sparkline(ui, samples, color, 22.0);
+    ui.add_space(1.0);
+}
+
+fn tab_pill(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
+    let p = theme::current(ui.ctx());
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).size(11.0).color(if selected {
+            p.accent
+        } else {
+            p.text_secondary
+        }))
+        .fill(if selected { p.accent_bg } else { p.surface })
+        .stroke(egui::Stroke::new(
+            1.0,
+            if selected { p.accent } else { p.card_border },
+        ))
+        .rounding(egui::Rounding::same(6.0))
+        .min_size(egui::vec2(68.0, 24.0)),
+    )
+    .clicked()
+}
+
+fn compact_gpu_name(name: &str) -> &str {
+    name.strip_prefix("NVIDIA GeForce ").unwrap_or(name)
+}
+
+fn system_status_card(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mut egui::Ui) {
+    let p = theme::current(ui.ctx());
     let width = ui.available_width();
-    egui::Frame::none()
-        .fill(egui::Color32::from_rgb(24, 39, 62))
-        .rounding(egui::Rounding::same(18.0))
-        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(50, 77, 111)))
-        .inner_margin(egui::Margin::same(20.0))
-        .show(ui, |ui| {
-            ui.set_min_width((width - 40.0).max(10.0));
-            ui.spacing_mut().item_spacing.y = 6.0;
-            let active = app.session_active();
-            let busy =
-                app.is_boosting || app.is_restoring || app.action_busy || app.process_refresh_busy;
-            ui.horizontal(|ui| {
-                icons::show(ui, Icon::Shield, 18.0, theme::ACCENT);
-                widgets::status_badge(
-                    ui,
-                    if active {
-                        "会话已开启"
-                    } else {
-                        "游戏准备"
-                    },
-                    if active {
-                        theme::SUCCESS
-                    } else {
-                        theme::ACCENT
-                    },
-                );
-            });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let text_width = (ui.available_width() - 200.0).max(160.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(text_width, 80.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_min_width(text_width);
-                        ui.label(
-                            egui::RichText::new(if app.is_restoring {
-                                "正在恢复原设置"
-                            } else if app.is_boosting {
-                                "正在准备游戏会话"
-                            } else if active {
-                                "专注你的下一场对局"
-                            } else {
-                                "准备好，开始游戏"
-                            })
-                            .size(23.0)
-                            .strong()
-                            .color(theme::TEXT_PRIMARY),
-                        );
-                        ui.label(
-                            egui::RichText::new("调整电源和游戏模式，保留游戏、反作弊及语音进程。")
-                                .size(12.0)
-                                .color(theme::TEXT_SECONDARY),
-                        );
-                        ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui| {
-                            for (name, exe) in [
-                                ("无畏契约", "VALORANT-Win64-Shipping.exe"),
-                                ("英雄联盟", "League of Legends.exe"),
-                                ("穿越火线", "crossfire.exe"),
-                            ] {
-                                let selected =
-                                    app.config.selected_game.as_deref().is_some_and(|game| {
-                                        crate::core::process_manager::normalize_exe_name(game)
-                                            == crate::core::process_manager::normalize_exe_name(exe)
-                                    });
-                                let button = egui::Button::new(
-                                    egui::RichText::new(name).size(12.0).color(if selected {
-                                        theme::ACCENT
-                                    } else {
-                                        theme::TEXT_SECONDARY
-                                    }),
-                                )
-                                .fill(if selected {
-                                    theme::ACCENT_BG
-                                } else {
-                                    theme::SURFACE
-                                })
-                                .stroke(egui::Stroke::new(
-                                    1.0,
-                                    if selected {
-                                        theme::ACCENT
-                                    } else {
-                                        theme::CARD_BORDER
-                                    },
-                                ))
-                                .rounding(egui::Rounding::same(7.0))
-                                .min_size(egui::vec2(84.0, 30.0));
-                                if ui.add_enabled(!busy && !active, button).clicked() {
-                                    app.config.select_competitive_game(exe);
-                                    app.save_config();
-                                }
-                            }
-                        });
-                    },
-                );
-                ui.vertical(|ui| {
-                    ui.set_min_width(180.0);
-                    let title = if app.is_restoring {
-                        "恢复中…"
-                    } else if app.is_boosting {
-                        "准备中…"
-                    } else if active {
-                        "加速已开启"
-                    } else {
-                        "启动加速"
-                    };
-                    if ui
-                        .add_enabled(
-                            !busy && !active,
-                            theme::primary_button(title).min_size(egui::vec2(180.0, 44.0)),
-                        )
-                        .clicked()
-                    {
-                        app.start_boost();
+    theme::card_frame(ui).show(ui, |ui| {
+        ui.set_min_width((width - 32.0).max(10.0));
+        ui.spacing_mut().item_spacing.y = 3.0;
+        widgets::section_header(ui, "内存与显卡状态");
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(if stats.gpu_name.is_empty() {
+                    "等待显卡信息"
+                } else if width < 340.0 {
+                    compact_gpu_name(&stats.gpu_name)
+                } else {
+                    &stats.gpu_name
+                })
+                .size(11.5)
+                .color(p.text_dim),
+            );
+            if stats.gpu_available {
+                let thermal = match (stats.gpu_driver.is_empty(), stats.gpu_temp > 0.0) {
+                    (false, true) => {
+                        format!("{} · {:.0}°C", stats.gpu_driver, stats.gpu_temp)
                     }
-                    if active {
-                        if ui
-                            .add_enabled(
-                                !busy,
-                                theme::secondary_button("停止并恢复原设置")
-                                    .min_size(egui::vec2(180.0, 36.0)),
-                            )
-                            .clicked()
-                        {
-                            app.restore_boost();
-                        }
-                    } else {
-                        ui.label(
-                            egui::RichText::new("游戏结束后停止并恢复")
-                                .size(11.0)
-                                .color(theme::TEXT_DIM),
-                        );
-                    }
-                });
-            });
-            if let Some(result) = &app.boost_result {
-                ui.add_space(8.0);
-                for message in &result.messages {
-                    ui.label(
-                        egui::RichText::new(message)
-                            .size(12.0)
-                            .color(theme::TEXT_SECONDARY),
+                    (false, false) => stats.gpu_driver.clone(),
+                    (true, true) => format!("{:.0}°C", stats.gpu_temp),
+                    (true, false) => String::new(),
+                };
+                if !thermal.is_empty() {
+                    widgets::status_badge(
+                        ui,
+                        &thermal,
+                        if stats.gpu_temp >= 80.0 {
+                            p.warning
+                        } else {
+                            p.success
+                        },
                     );
                 }
-                for error in &result.errors {
-                    ui.label(egui::RichText::new(error).size(12.0).color(theme::WARNING));
-                }
-                if let Some(time) = &app.last_boost_time {
-                    ui.label(
-                        egui::RichText::new(format!("上次操作 · {time}"))
-                            .size(11.0)
-                            .color(theme::TEXT_DIM),
-                    );
-                }
+                let peak = stats
+                    .gpu_history
+                    .iter()
+                    .copied()
+                    .filter(|sample| sample.is_finite())
+                    .fold(0.0_f32, f32::max);
+                widgets::status_badge(ui, &format!("峰值 {:.0}%", peak), p.chart);
             }
         });
+        ui.add_space(2.0);
+        widgets::gauge_row(ui, "内存", stats.ram_usage_percent);
+        ui.label(
+            egui::RichText::new(format!(
+                "{:.1} / {:.1} GB",
+                stats.ram_used_gb, stats.ram_total_gb
+            ))
+            .size(10.5)
+            .color(p.text_dim),
+        );
+        ui.add_space(1.0);
+        if stats.gpu_available && stats.gpu_mem_total_mb > 0 {
+            let vram = stats.gpu_mem_used_mb as f32 / stats.gpu_mem_total_mb as f32 * 100.0;
+            widgets::gauge_row(ui, "显存", vram);
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} / {} MB",
+                    stats.gpu_mem_used_mb, stats.gpu_mem_total_mb
+                ))
+                .size(10.5)
+                .color(p.text_dim),
+            );
+        } else {
+            ui.label(
+                egui::RichText::new("当前没有 GPU 监控读数")
+                    .size(11.5)
+                    .color(p.text_secondary),
+            );
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(theme::secondary_button(ui, "进程管理").min_size(egui::vec2(96.0, 32.0)))
+                .clicked()
+            {
+                app.current_page = Page::Process;
+            }
+            if ui
+                .add(theme::secondary_button(ui, "显卡设置").min_size(egui::vec2(96.0, 32.0)))
+                .clicked()
+            {
+                app.current_page = Page::Gpu;
+            }
+        });
+    });
 }

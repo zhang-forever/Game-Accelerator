@@ -67,7 +67,6 @@ fn main() {
         options,
         Box::new(move |cc| {
             setup_chinese_fonts(&cc.egui_ctx);
-            apply_dark_theme(&cc.egui_ctx);
             Ok(Box::new(GameAcceleratorApp::new(cc, smoke_directory)))
         }),
     )
@@ -111,8 +110,4 @@ fn setup_chinese_fonts(ctx: &egui::Context) {
     }
 
     ctx.set_fonts(fonts);
-}
-
-fn apply_dark_theme(ctx: &egui::Context) {
-    ui::theme::apply(ctx);
 }

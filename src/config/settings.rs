@@ -1,3 +1,4 @@
+use crate::ui::theme::UiTheme;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::Write;
@@ -29,6 +30,12 @@ pub struct AppConfig {
     pub kill_background_processes: bool,
     pub clean_memory: bool,
     pub set_high_priority: bool,
+    #[serde(default)]
+    pub ui_theme: UiTheme,
+    /// Absolute EXE path used only for the Windows GPU preference registry
+    /// value. Independent from the game preset that identifies the process.
+    #[serde(default)]
+    pub gpu_game_exe_path: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -66,6 +73,8 @@ impl Default for AppConfig {
             kill_background_processes: false,
             clean_memory: false,
             set_high_priority: false,
+            ui_theme: UiTheme::default(),
+            gpu_game_exe_path: None,
         }
     }
 }
@@ -101,6 +110,16 @@ impl AppConfig {
                     config.clean_memory = false;
                     config.set_high_priority = false;
                     config.config_version = CONFIG_VERSION;
+                }
+                // Older configurations kept the GPU path only in selected_game.
+                if config.gpu_game_exe_path.is_none() {
+                    if let Some(path) = config
+                        .selected_game
+                        .as_ref()
+                        .filter(|path| path.contains(['\\', '/']))
+                    {
+                        config.gpu_game_exe_path = Some(path.clone());
+                    }
                 }
                 Ok(config)
             }
@@ -274,6 +293,74 @@ mod tests {
         config.select_competitive_game("League of Legends.exe");
         let saved = toml::to_string_pretty(&config).unwrap();
         assert_eq!(toml::from_str::<AppConfig>(&saved).unwrap(), config);
+    }
+
+    #[test]
+    fn ui_theme_defaults_for_older_configs_and_round_trips_every_theme() {
+        let legacy: AppConfig = toml::from_str("selected_game = 'crossfire.exe'").unwrap();
+        assert_eq!(legacy.ui_theme, UiTheme::FluentDark);
+
+        let mut config = AppConfig::default();
+        assert_eq!(config.ui_theme, UiTheme::FluentDark);
+        for theme in UiTheme::ALL {
+            config.ui_theme = theme;
+            let saved = toml::to_string_pretty(&config).unwrap();
+            assert_eq!(toml::from_str::<AppConfig>(&saved).unwrap().ui_theme, theme);
+        }
+    }
+
+    #[test]
+    fn competitive_preset_never_overwrites_gpu_game_path() {
+        let mut config = AppConfig {
+            gpu_game_exe_path: Some("D:\\Games\\valorant.exe".to_string()),
+            ..Default::default()
+        };
+        for preset in [
+            "VALORANT-Win64-Shipping.exe",
+            "League of Legends.exe",
+            "crossfire.exe",
+        ] {
+            config.select_competitive_game(preset);
+            assert_eq!(
+                config.gpu_game_exe_path.as_deref(),
+                Some("D:\\Games\\valorant.exe")
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_selected_game_path_migrates_to_gpu_path() {
+        let path = std::env::temp_dir().join(format!(
+            "game-accelerator-gpu-migration-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "selected_game = 'D:\\Games\\valorant.exe'\n").unwrap();
+        let config = AppConfig::load_from(&path).unwrap();
+        assert_eq!(
+            config.selected_game.as_deref(),
+            Some("D:\\Games\\valorant.exe")
+        );
+        assert_eq!(
+            config.gpu_game_exe_path.as_deref(),
+            Some("D:\\Games\\valorant.exe")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "selected_game = 'D:\\Games\\valorant.exe'\n"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn preset_filename_is_not_migrated_to_gpu_path() {
+        let path = std::env::temp_dir().join(format!(
+            "game-accelerator-gpu-migration-preset-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "selected_game = 'crossfire.exe'\n").unwrap();
+        let config = AppConfig::load_from(&path).unwrap();
+        assert!(config.gpu_game_exe_path.is_none());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

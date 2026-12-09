@@ -1,9 +1,11 @@
 use crate::config::AppConfig;
 use crate::core::{BoostResult, BoostSession};
 use crate::monitor::{MonitorControl, SystemStats};
+use crate::ui::theme::{self, UiTheme};
 use crate::ui::{dashboard, gpu_page, process_page, settings_page, system_opt_page};
 use parking_lot::Mutex;
 use std::sync::Arc;
+use std::time::Instant;
 
 type BackgroundResult<T> = Arc<Mutex<Option<T>>>;
 type ActionUpdate = (ActionTarget, Result<String, String>);
@@ -20,6 +22,28 @@ pub enum Page {
     Gpu,
     SystemOpt,
     Settings,
+}
+
+impl Page {
+    pub fn title(self) -> &'static str {
+        match self {
+            Page::Dashboard => "性能概览",
+            Page::Process => "进程管理",
+            Page::Gpu => "显卡设置",
+            Page::SystemOpt => "系统优化",
+            Page::Settings => "偏好设置",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Page::Dashboard => "为下一场对局做好准备，随时查看电脑的资源状态。",
+            Page::Process => "查看正在运行的程序和资源占用，按需管理后台任务。",
+            Page::Gpu => "查看显卡实时读数，为游戏选择 Windows 高性能显卡。",
+            Page::SystemOpt => "直接修改会持续生效，请按需调整游戏模式与系统服务。",
+            Page::Settings => "选择常玩的游戏，配置一键加速的行为。",
+        }
+    }
 }
 
 /// Top-level application state, implementing [`eframe::App`] for the egui
@@ -48,6 +72,9 @@ pub struct GameAcceleratorApp {
     pub is_restoring: bool,
     pub action_busy: bool,
     pub boost_session: Option<BoostSession>,
+    pub boost_session_running: bool,
+    pub boost_started_at: Option<Instant>,
+    pub blacklist_input: String,
     boost_channel: BackgroundResult<BoostUpdate>,
     action_channel: BackgroundResult<ActionUpdate>,
     monitor_control: Arc<MonitorControl>,
@@ -107,16 +134,18 @@ impl ProcessInfo {
 
 impl GameAcceleratorApp {
     /// Create a new application instance. Loads persisted configuration,
-    /// spawns the background system monitor thread, and checks for
-    /// administrator privileges.
+    /// applies the saved theme, spawns the background system monitor thread,
+    /// and checks for administrator privileges.
     pub fn new(
-        _cc: &eframe::CreationContext<'_>,
+        cc: &eframe::CreationContext<'_>,
         smoke_directory: Option<std::path::PathBuf>,
     ) -> Self {
         let (config, settings_status) = match AppConfig::load() {
             Ok(config) => (config, None),
             Err(error) => (AppConfig::default(), Some(format!("⚠ {}", error))),
         };
+        theme::apply(&cc.egui_ctx, config.ui_theme);
+
         let stats = Arc::new(Mutex::new(SystemStats::default()));
         let monitor_control = Arc::new(MonitorControl::default());
 
@@ -150,6 +179,9 @@ impl GameAcceleratorApp {
             is_restoring: false,
             action_busy: false,
             boost_session: None,
+            boost_session_running: false,
+            boost_started_at: None,
+            blacklist_input: String::new(),
             action_channel: Arc::new(Mutex::new(None)),
             monitor_control,
             close_after_work: false,
@@ -172,6 +204,13 @@ impl GameAcceleratorApp {
             || self.session_active()
         {
             return;
+        }
+        if self
+            .sysopt_status
+            .as_deref()
+            .is_some_and(|status| status.contains("加速会话已结束"))
+        {
+            self.sysopt_status = None;
         }
         self.is_boosting = true;
 
@@ -198,6 +237,10 @@ impl GameAcceleratorApp {
                 let active = session.has_changes()
                     || result.errors.is_empty()
                     || result.processes_killed > 0;
+                if active {
+                    self.boost_session_running = true;
+                    self.boost_started_at = Some(Instant::now());
+                }
                 self.boost_result = Some(result);
                 self.boost_session = active.then_some(session);
                 self.sysopt_status = None;
@@ -212,12 +255,16 @@ impl GameAcceleratorApp {
                     Some(session)
                 };
                 self.is_restoring = false;
-                self.sysopt_status = Some(if errors.is_empty() {
-                    "✓ 加速会话已结束".to_string()
+                if errors.is_empty() {
+                    self.boost_session_running = false;
+                    self.boost_started_at = None;
+                    self.boost_result = None;
+                    self.sysopt_status = Some("✓ 加速会话已结束，原设置已恢复".to_string());
                 } else {
                     self.close_after_work = false;
-                    format!("⚠ 恢复未完成，请重试：{}", errors.join("；"))
-                });
+                    self.sysopt_status =
+                        Some(format!("⚠ 恢复未完成，请重试：{}", errors.join("；")));
+                }
                 self.monitor_control.request_refresh();
             }
             None => {}
@@ -225,11 +272,38 @@ impl GameAcceleratorApp {
     }
 
     pub fn session_active(&self) -> bool {
-        self.boost_session.is_some()
+        self.boost_session.is_some() || self.boost_session_running
+    }
+
+    pub fn has_restorable_changes(&self) -> bool {
+        self.boost_session
+            .as_ref()
+            .is_some_and(BoostSession::has_changes)
+    }
+
+    /// Elapsed active-session time formatted as `MM:SS`.
+    pub fn session_elapsed_label(&self) -> String {
+        let seconds = self
+            .boost_started_at
+            .map_or(0, |started| started.elapsed().as_secs());
+        format!("{:02}:{:02}", seconds / 60, seconds % 60)
     }
 
     pub fn restore_boost(&mut self) {
-        if self.is_boosting || self.is_restoring || self.action_busy {
+        if self.is_boosting
+            || self.is_restoring
+            || self.action_busy
+            || !self.session_active()
+            || self.process_refresh_busy
+        {
+            return;
+        }
+        if !self.has_restorable_changes() {
+            self.boost_session_running = false;
+            self.boost_started_at = None;
+            self.boost_session = None;
+            self.boost_result = None;
+            self.sysopt_status = Some("✓ 加速会话已结束（本次未更改系统默认项）".to_string());
             return;
         }
         let Some(mut session) = self.boost_session.take() else {
@@ -335,12 +409,6 @@ impl GameAcceleratorApp {
         });
     }
 
-    pub fn refresh_process_membership(&mut self) {
-        for process in &mut self.process_list {
-            process.refresh_membership(&self.config);
-        }
-    }
-
     fn poll_processes(&mut self) {
         let done = self.process_channel.lock().take();
         if let Some((processes, status)) = done {
@@ -369,22 +437,150 @@ impl GameAcceleratorApp {
             self.process_list_initialized = true;
         }
     }
+
+    /// Recompute whitelist and blacklist membership for every listed process.
+    pub fn sync_process_list_flags(&mut self) {
+        for process in &mut self.process_list {
+            process.refresh_membership(&self.config);
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let p = theme::current(ui.ctx());
+        ui.horizontal(|ui| {
+            let left_width = (ui.available_width() - 420.0).max(140.0);
+            ui.vertical(|ui| {
+                ui.set_width(left_width);
+                ui.set_max_width(left_width);
+                ui.label(
+                    egui::RichText::new(self.current_page.title())
+                        .size(20.0)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(self.current_page.description())
+                            .size(12.0)
+                            .color(p.text_secondary),
+                    )
+                    .truncate(),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let can_restart = !self.is_boosting
+                    && !self.is_restoring
+                    && !self.action_busy
+                    && !self.process_refresh_busy
+                    && !self.session_active();
+                if self.is_admin {
+                    crate::ui::widgets::status_badge(ui, "管理员模式", p.success);
+                } else if ui
+                    .add_enabled(
+                        can_restart,
+                        theme::secondary_button(ui, "普通权限 · 提权重启").min_size(egui::vec2(142.0, 30.0)),
+                    )
+                    .on_hover_text("监控和游戏模式可使用普通权限；修改系统服务、GPU 调度或遇到权限不足时再提权。重启会弹出 UAC 确认。")
+                    .clicked()
+                {
+                    match crate::core::elevation::try_elevate_if_needed() {
+                        Ok(true) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                        Ok(false) => {}
+                        Err(error) => self.sysopt_status = Some(format!("⚠ {error}")),
+                    }
+                }
+
+                egui::Frame::none()
+                    .fill(p.surface)
+                    .stroke(egui::Stroke::new(1.0, p.card_border))
+                    .rounding(egui::Rounding::same(8.0))
+                    .inner_margin(egui::Margin::same(2.0))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
+                        ui.spacing_mut().interact_size.y = 24.0;
+                        ui.with_layout(
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                for choice in UiTheme::ALL {
+                                let selected = self.config.ui_theme == choice;
+                                let button = egui::Button::new(
+                                    egui::RichText::new(choice.label()).size(11.5).color(
+                                        if selected {
+                                            p.accent
+                                        } else {
+                                            p.text_secondary
+                                        },
+                                    ),
+                                )
+                                .fill(if selected {
+                                    p.accent_bg
+                                } else {
+                                    egui::Color32::TRANSPARENT
+                                })
+                                .stroke(if selected {
+                                    egui::Stroke::new(1.0, p.accent)
+                                } else {
+                                    egui::Stroke::NONE
+                                })
+                                .rounding(egui::Rounding::same(6.0))
+                                .min_size(egui::vec2(72.0, 26.0));
+                                if ui.add(button).clicked() && !selected {
+                                    self.config.ui_theme = choice;
+                                    theme::apply(ui.ctx(), choice);
+                                    self.save_config();
+                                }
+                            }
+                        });
+                    });
+            });
+        });
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(8.0);
+    }
 }
 
-/// UTC timestamp, explicitly labelled instead of misrepresenting it as local time.
+/// Local wall-clock timestamp for the "last action" label.
+#[cfg(windows)]
 fn format_clock_time() -> String {
-    use std::time::SystemTime;
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    // SAFETY: `GetLocalTime` writes every field of the aligned `SYSTEMTIME`
+    // before returning, so the value is fully initialized when read.
+    let time = unsafe {
+        let mut time = std::mem::MaybeUninit::<SYSTEMTIME>::uninit();
+        GetLocalTime(time.as_mut_ptr());
+        time.assume_init()
+    };
+    format!("{:02}:{:02}:{:02}", time.wHour, time.wMinute, time.wSecond)
+}
+
+#[cfg(not(windows))]
+fn format_clock_time() -> String {
+    let utc_seconds = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    let secs = (now % 86400) as u32;
+        .as_secs()
+        % 86400;
     format!(
         "{:02}:{:02}:{:02} UTC",
-        secs / 3600,
-        (secs % 3600) / 60,
-        secs % 60
+        utc_seconds / 3600,
+        (utc_seconds % 3600) / 60,
+        utc_seconds % 60
     )
+}
+
+/// Friendly preset name for a process basename or executable path.
+pub fn game_display_name(game: &str) -> String {
+    let file = crate::core::process_manager::normalize_exe_name(game);
+    match file.as_str() {
+        "valorant-win64-shipping.exe" => "无畏契约",
+        "league of legends.exe" => "英雄联盟",
+        "crossfire.exe" => "穿越火线",
+        _ => game.rsplit(['\\', '/']).next().unwrap_or(game),
+    }
+    .to_string()
 }
 
 impl eframe::App for GameAcceleratorApp {
@@ -413,13 +609,14 @@ impl eframe::App for GameAcceleratorApp {
         }
 
         // Wait for in-flight changes and restore them before a normal close.
+        // An active session with nothing to restore does not delay closing.
         if !self.exit_ready
             && ctx.input(|input| input.viewport().close_requested())
             && (self.is_boosting
                 || self.is_restoring
                 || self.action_busy
                 || self.process_refresh_busy
-                || self.session_active())
+                || self.has_restorable_changes())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.close_after_work = true;
@@ -431,7 +628,7 @@ impl eframe::App for GameAcceleratorApp {
             && !self.action_busy
             && !self.process_refresh_busy
         {
-            if self.session_active() {
+            if self.has_restorable_changes() {
                 self.restore_boost();
             } else {
                 self.exit_ready = true;
@@ -444,61 +641,49 @@ impl eframe::App for GameAcceleratorApp {
             .exact_width(196.0)
             .frame(
                 egui::Frame::none()
-                    .fill(crate::ui::theme::SIDEBAR_BG)
+                    .fill(theme::current(ctx).sidebar_bg)
                     .inner_margin(egui::Margin::symmetric(14.0, 24.0)),
             )
             .show(ctx, |ui| {
                 if self.close_after_work || self.exit_ready {
                     ui.disable();
                 }
+                let p = theme::current(ui.ctx());
                 ui.horizontal(|ui| {
                     let (rect, _) =
                         ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
-                    ui.painter().rect_filled(
-                        rect,
-                        egui::Rounding::same(10.0),
-                        crate::ui::theme::ACCENT_BG,
-                    );
+                    ui.painter()
+                        .rect_filled(rect, egui::Rounding::same(10.0), p.accent_bg);
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
                         "G",
                         egui::FontId::proportional(23.0),
-                        crate::ui::theme::ACCENT,
+                        p.accent,
                     );
                     ui.vertical(|ui| {
                         ui.label(
                             egui::RichText::new("游戏加速器")
                                 .size(16.0)
                                 .strong()
-                                .color(crate::ui::theme::TEXT_PRIMARY),
+                                .color(p.text_primary),
                         );
                         ui.label(
                             egui::RichText::new("GAME ACCELERATOR")
                                 .size(9.5)
-                                .color(crate::ui::theme::TEXT_DIM),
+                                .color(p.text_dim),
                         );
                     });
                 });
-                ui.add_space(30.0);
-                ui.label(
-                    egui::RichText::new("工作台")
-                        .size(11.0)
-                        .color(crate::ui::theme::TEXT_DIM),
-                );
-                ui.add_space(8.0);
-                for (page, label, icon) in [
-                    (
-                        Page::Dashboard,
-                        "性能概览",
-                        crate::ui::icons::Icon::Overview,
-                    ),
-                    (Page::Process, "进程管理", crate::ui::icons::Icon::Processes),
-                    (Page::Gpu, "显卡设置", crate::ui::icons::Icon::Gpu),
-                    (Page::SystemOpt, "系统优化", crate::ui::icons::Icon::Sliders),
-                    (Page::Settings, "偏好设置", crate::ui::icons::Icon::Settings),
+                ui.add_space(28.0);
+                for (page, icon) in [
+                    (Page::Dashboard, crate::ui::icons::Icon::Overview),
+                    (Page::Process, crate::ui::icons::Icon::Processes),
+                    (Page::Gpu, crate::ui::icons::Icon::Gpu),
+                    (Page::SystemOpt, crate::ui::icons::Icon::Sliders),
+                    (Page::Settings, crate::ui::icons::Icon::Settings),
                 ] {
-                    if navigation_row(ui, label, icon, self.current_page == page).clicked() {
+                    if navigation_row(ui, page.title(), icon, self.current_page == page).clicked() {
                         self.current_page = page;
                     }
                     ui.add_space(5.0);
@@ -507,84 +692,96 @@ impl eframe::App for GameAcceleratorApp {
                     ui.label(
                         egui::RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION")))
                             .size(11.0)
-                            .color(crate::ui::theme::TEXT_DIM),
+                            .color(p.text_dim),
                     );
                     ui.add_space(10.0);
                     egui::Frame::none()
-                        .fill(crate::ui::theme::CARD_BG)
+                        .fill(p.card_bg)
                         .rounding(egui::Rounding::same(10.0))
+                        .stroke(egui::Stroke::new(1.0, p.card_border))
                         .inner_margin(egui::Margin::same(12.0))
                         .show(ui, |ui| {
                             ui.set_min_width(140.0);
-                            ui.horizontal(|ui| {
-                                let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(7.0, 7.0),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().circle_filled(
-                                    rect.center(),
-                                    3.0,
-                                    crate::ui::theme::SUCCESS,
-                                );
-                                ui.label(
-                                    egui::RichText::new("资源监控运行中")
-                                        .size(11.5)
-                                        .color(crate::ui::theme::TEXT_SECONDARY),
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.horizontal(|ui| {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(7.0, 7.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(rect.center(), 3.0, p.success);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(if self.session_active() {
+                                                format!("加速中 · {}", self.session_elapsed_label())
+                                            } else {
+                                                "资源监控运行中".to_string()
+                                            })
+                                            .size(11.0)
+                                            .color(p.text_secondary),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                                let detail = if self.session_active() {
+                                    self.config
+                                        .selected_game
+                                        .as_deref()
+                                        .map(|game| {
+                                            format!("目标游戏 · {}", game_display_name(game))
+                                        })
+                                        .unwrap_or_else(|| "系统优化进行中".to_string())
+                                } else {
+                                    self.config
+                                        .selected_game
+                                        .as_deref()
+                                        .map(|game| {
+                                            format!("目标游戏 · {}", game_display_name(game))
+                                        })
+                                        .unwrap_or_else(|| "手动启动 · 按需优化".to_string())
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(detail).size(10.5).color(p.text_dim),
+                                    )
+                                    .truncate(),
                                 );
                             });
-                            ui.label(
-                                egui::RichText::new("手动启动 · 按需优化")
-                                    .size(10.5)
-                                    .color(crate::ui::theme::TEXT_DIM),
-                            );
                         });
                 });
             });
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(crate::ui::theme::BG).inner_margin(egui::Margin::symmetric(24.0,20.0)))
+            .frame(
+                egui::Frame::none()
+                    .fill(theme::current(ctx).bg)
+                    .inner_margin(egui::Margin::symmetric(24.0, 16.0)),
+            )
             .show(ctx, |ui| {
-                if self.close_after_work || self.exit_ready { ui.disable(); }
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("工作台").size(12.0).color(crate::ui::theme::TEXT_DIM));
-                    ui.label(egui::RichText::new("/").size(12.0).color(crate::ui::theme::TEXT_DIM));
-                    let label=match self.current_page {
-                        Page::Dashboard=>"性能概览", Page::Process=>"进程管理",Page::Gpu=>"显卡设置",
-                        Page::SystemOpt=>"系统优化",Page::Settings=>"偏好设置",
-                    };
-                    ui.label(egui::RichText::new(label).size(12.0).color(crate::ui::theme::TEXT_SECONDARY));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
-                        if !self.is_admin {
-                            let can_restart=!self.is_boosting&&!self.is_restoring&&!self.action_busy&&!self.process_refresh_busy&&!self.session_active();
-                            if ui.add_enabled(can_restart,crate::ui::theme::secondary_button("管理员权限").min_size(egui::vec2(100.0,30.0)))
-                                .on_hover_text("监控和游戏模式可使用普通权限；修改系统服务、GPU 调度或遇到权限不足时再提权。").clicked() {
-                                match crate::core::elevation::try_elevate_if_needed() {
-                                    Ok(true)=>ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                                    Ok(false)=>{},
-                                    Err(error)=>self.sysopt_status=Some(format!("⚠ {error}")),
-                                }
-                            }
-                        }
-                        crate::ui::widgets::status_badge(ui,if self.is_admin{"管理员模式"}else{"普通权限"},crate::ui::theme::TEXT_SECONDARY);
-                    });
-                });
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(18.0);
-                if let Some(status)=&self.sysopt_status {
-                    if self.current_page!=Page::SystemOpt {
-                        crate::ui::widgets::notice(ui,status,if status.starts_with('✓'){crate::ui::theme::SUCCESS}else{crate::ui::theme::WARNING});
+                if self.close_after_work || self.exit_ready {
+                    ui.disable();
+                }
+                self.top_bar(ui);
+                if let Some(status) = &self.sysopt_status {
+                    if self.current_page != Page::SystemOpt {
+                        let color = if status.starts_with('✓') {
+                            theme::current(ui.ctx()).success
+                        } else {
+                            theme::current(ui.ctx()).warning
+                        };
+                        crate::ui::widgets::notice(ui, status, color);
                     }
                 }
-                if let Some(status)=&self.settings_status {
-                    if self.current_page!=Page::Settings && status.starts_with('⚠') {crate::ui::widgets::notice(ui,status,crate::ui::theme::WARNING);}
+                if let Some(status) = &self.settings_status {
+                    if self.current_page != Page::Settings && status.starts_with('⚠') {
+                        crate::ui::widgets::notice(ui, status, theme::current(ui.ctx()).warning);
+                    }
                 }
                 match self.current_page {
-                    Page::Dashboard=>dashboard::show(self,ui),
-                    Page::Process=>process_page::show(self,ui),
-                    Page::Gpu=>gpu_page::show(self,ui),
-                    Page::SystemOpt=>system_opt_page::show(self,ui),
-                    Page::Settings=>settings_page::show(self,ui),
+                    Page::Dashboard => dashboard::show(self, ui),
+                    Page::Process => process_page::show(self, ui),
+                    Page::Gpu => gpu_page::show(self, ui),
+                    Page::SystemOpt => system_opt_page::show(self, ui),
+                    Page::Settings => settings_page::show(self, ui),
                 };
             });
         let page_ready = self.current_page != Page::Process
@@ -622,22 +819,19 @@ fn navigation_row(
     icon: crate::ui::icons::Icon,
     selected: bool,
 ) -> egui::Response {
+    let p = theme::current(ui.ctx());
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), egui::Sense::click());
     let background = if selected {
-        crate::ui::theme::ACCENT_BG
+        p.accent_bg
     } else if response.hovered() {
-        crate::ui::theme::SURFACE
+        p.surface
     } else {
         egui::Color32::TRANSPARENT
     };
     ui.painter()
         .rect_filled(rect, egui::Rounding::same(10.0), background);
-    let color = if selected {
-        crate::ui::theme::ACCENT
-    } else {
-        crate::ui::theme::TEXT_SECONDARY
-    };
+    let color = if selected { p.accent } else { p.text_secondary };
     if selected {
         ui.painter().rect_filled(
             egui::Rect::from_center_size(
@@ -645,7 +839,7 @@ fn navigation_row(
                 egui::vec2(3.0, 18.0),
             ),
             egui::Rounding::same(2.0),
-            crate::ui::theme::ACCENT,
+            p.accent,
         );
     }
     crate::ui::icons::paint(
@@ -699,6 +893,9 @@ mod tests {
             is_restoring: false,
             action_busy: false,
             boost_session: None,
+            boost_session_running: false,
+            boost_started_at: None,
+            blacklist_input: String::new(),
             boost_channel: Arc::new(Mutex::new(None)),
             action_channel: Arc::new(Mutex::new(None)),
             monitor_control: Arc::new(MonitorControl::default()),
@@ -842,6 +1039,67 @@ mod tests {
         assert!(app.boost_channel.lock().is_none());
     }
 
+    fn process(name: &str, pid: u32) -> ProcessInfo {
+        ProcessInfo {
+            name: name.to_string(),
+            pid,
+            cpu_usage: 0.0,
+            memory_mb: 0,
+            is_whitelisted: false,
+            is_blacklisted: false,
+            is_protected: false,
+        }
+    }
+
+    #[test]
+    fn syncing_flags_is_case_insensitive_for_every_row() {
+        let mut app = idle_app();
+        app.config.whitelist = ["Chrome.exe".to_string()].into_iter().collect();
+        app.config.blacklist = ["MSEDGEWEBVIEW2.exe".to_string()].into_iter().collect();
+        app.process_list = vec![
+            process("chrome.exe", 1),
+            process("CHROME.EXE", 2),
+            process("msedgewebview2.exe", 3),
+            process("notepad.exe", 4),
+        ];
+        app.sync_process_list_flags();
+        assert!(app.process_list[0].is_whitelisted);
+        assert!(app.process_list[1].is_whitelisted);
+        assert!(app.process_list[2].is_blacklisted);
+        assert!(!app.process_list[2].is_whitelisted);
+        assert!(!app.process_list[3].is_whitelisted);
+        assert!(!app.process_list[3].is_blacklisted);
+    }
+
+    #[test]
+    fn clean_session_end_clears_last_boost_result() {
+        let mut app = idle_app();
+        app.boost_session_running = true;
+        app.boost_started_at = Some(Instant::now());
+        app.boost_result = Some(BoostResult::default());
+        app.restore_boost();
+        assert!(app.boost_result.is_none());
+        assert!(!app.boost_session_running);
+        assert!(!app.session_active());
+        assert!(app
+            .sysopt_status
+            .as_deref()
+            .unwrap()
+            .contains("加速会话已结束"));
+    }
+
+    #[test]
+    fn restored_session_clears_last_boost_result() {
+        let mut app = idle_app();
+        app.is_restoring = true;
+        app.boost_result = Some(BoostResult::default());
+        *app.boost_channel.lock() =
+            Some(BoostUpdate::Restored(BoostSession::default(), Vec::new()));
+        app.poll_boost();
+        assert!(app.boost_result.is_none());
+        assert!(!app.is_restoring);
+    }
+
     #[test]
     fn closing_does_not_start_new_work_after_restore_result_arrives() {
         let mut app = idle_app();
@@ -880,6 +1138,31 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("access denied"));
+    }
+
+    #[test]
+    fn session_without_restorable_changes_is_active_until_stopped() {
+        let mut app = idle_app();
+        *app.boost_channel.lock() = Some(BoostUpdate::Started(
+            BoostResult::default(),
+            BoostSession::default(),
+        ));
+        app.poll_boost();
+        assert!(app.boost_session_running);
+        assert!(app.boost_started_at.is_some());
+        assert!(app.session_active());
+        assert!(!app.has_restorable_changes());
+
+        app.restore_boost();
+        assert!(!app.boost_session_running);
+        assert!(app.boost_started_at.is_none());
+        assert!(app.boost_session.is_none());
+        assert!(!app.session_active());
+        assert!(app
+            .sysopt_status
+            .as_deref()
+            .unwrap()
+            .contains("加速会话已结束"));
     }
 }
 

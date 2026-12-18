@@ -1,99 +1,105 @@
-<?xml version="1.0" encoding="windows-1252"?>
+<?xml version="1.0" encoding="utf-8"?>
 
 <!--
-  WiX installer definition for Game Accelerator.
-  Built via `cargo wix`. Produces a clickable MSI that installs the app and
-  creates Start Menu and Desktop shortcuts.
+  WiX v5 installer definition for Game Accelerator.
+  Produces a per-user MSI with an install-directory wizard, Start Menu and
+  Desktop shortcuts, and standard Windows Settings / Control Panel entries.
 
   The UpgradeCode below must stay constant across releases so that new versions
   upgrade an existing install instead of installing side by side.
 -->
 
-<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-    <Product
-        Id="*"
-        Name="Game Accelerator"
-        UpgradeCode="7E3F2A18-5C4B-4D9E-A1F6-2B8C9D0E1F34"
-        Manufacturer="mi"
-        Language="1033"
-        Codepage="1252"
-        Version="$(var.Version)">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
 
-        <Package Id="*"
-            Keywords="Installer"
-            Description="Game Accelerator - Lightweight Windows game booster"
-            Manufacturer="mi"
-            InstallerVersion="450"
-            Languages="1033"
-            Compressed="yes"
-            InstallScope="perMachine"
-            SummaryCodepage="1252" />
+    <Package Name="Game Accelerator"
+             Manufacturer="mi"
+             Version="$(var.Version)"
+             UpgradeCode="7E3F2A18-5C4B-4D9E-A1F6-2B8C9D0E1F34"
+             Scope="perUser"
+             Compressed="yes">
 
-        <MajorUpgrade
-            Schedule="afterInstallInitialize"
-            DowngradeErrorMessage="A newer version of [ProductName] is already installed. Setup will now exit." />
+        <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+        <MediaTemplate EmbedCab="yes" />
 
-        <Media Id="1" Cabinet="media1.cab" EmbedCab="yes" DiskPrompt="CD-ROM #1" />
-        <Property Id="DiskPrompt" Value="Game Accelerator Installation" />
+        <Icon Id="ProductIcon.ico" SourceFile="$(var.IconPath)" />
+        <Property Id="ARPPRODUCTICON" Value="ProductIcon.ico" />
+        <Property Id="ARPHELPLINK" Value="https://github.com/zhang-forever/Game-Accelerator" />
+        <Property Id="ARPURLINFOABOUT" Value="https://github.com/zhang-forever/Game-Accelerator" />
 
-        <Directory Id="TARGETDIR" Name="SourceDir">
-            <Directory Id="ProgramFiles64Folder" Name="PFiles">
-                <Directory Id="APPLICATIONFOLDER" Name="Game Accelerator">
-                    <Component Id="MainExecutable" Guid="9A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9">
-                        <File Id="exe0"
-                            Name="game-accelerator.exe"
-                            DiskId="1"
-                            Source="$(var.CargoTargetBinDir)\game-accelerator.exe"
-                            KeyPath="yes">
-                            <Shortcut Id="startmenuShortcut"
-                                Directory="ProgramMenuDir"
-                                Name="Game Accelerator"
-                                WorkingDirectory="APPLICATIONFOLDER"
-                                Icon="ProductIcon"
-                                IconIndex="0"
-                                Advertise="yes" />
-                            <Shortcut Id="desktopShortcut"
-                                Directory="DesktopFolder"
-                                Name="Game Accelerator"
-                                WorkingDirectory="APPLICATIONFOLDER"
-                                Icon="ProductIcon"
-                                IconIndex="0"
-                                Advertise="yes" />
-                        </File>
-                    </Component>
-                </Directory>
+        <StandardDirectory Id="LocalAppDataFolder">
+            <Directory Id="ProgramsFolder" Name="Programs">
+                <Directory Id="INSTALLFOLDER" Name="Game Accelerator" />
             </Directory>
-
-            <Directory Id="ProgramMenuFolder" Name="Programs">
-                <Directory Id="ProgramMenuDir" Name="Game Accelerator">
-                    <Component Id="ProgramMenuDir" Guid="B2C3D4E5-F607-1829-3A4B-5C6D7E8F9012">
-                        <RemoveFolder Id="cleanupShortcut" On="uninstall" />
-                        <RegistryValue Root="HKCU"
-                            Key="Software\mi\Game Accelerator"
-                            Type="string"
-                            Value=""
-                            KeyPath="yes" />
-                    </Component>
-                </Directory>
-            </Directory>
-
-            <Directory Id="DesktopFolder" Name="Desktop" />
-        </Directory>
+        </StandardDirectory>
+        <StandardDirectory Id="ProgramMenuFolder">
+            <Directory Id="ApplicationProgramsFolder" Name="Game Accelerator" />
+        </StandardDirectory>
+        <StandardDirectory Id="DesktopFolder">
+            <Component Id="DesktopShortcut" Guid="C3D4E5F6-0718-293A-4B5C-6D7E8F901223">
+                <Shortcut Id="ApplicationDesktopShortcut"
+                          Name="Game Accelerator"
+                          Description="Game Accelerator - Lightweight Windows game booster"
+                          Target="[INSTALLFOLDER]game-accelerator.exe"
+                          WorkingDirectory="INSTALLFOLDER"
+                          Icon="ProductIcon.ico"
+                          Advertise="no" />
+                <RegistryValue Root="HKCU"
+                               Key="Software\mi\Game Accelerator"
+                               Name="DesktopShortcut"
+                               Type="integer"
+                               Value="1"
+                               KeyPath="yes" />
+            </Component>
+        </StandardDirectory>
 
         <Feature Id="MainProgram"
-            Title="Game Accelerator"
-            Description="The main application."
-            Level="1"
-            ConfigurableDirectory="APPLICATIONFOLDER"
-            AllowAdvertise="no"
-            Display="expand"
-            Absent="disallow">
+                 Title="Game Accelerator"
+                 Description="The main application."
+                 Level="1"
+                 ConfigurableDirectory="INSTALLFOLDER">
             <ComponentRef Id="MainExecutable" />
-            <ComponentRef Id="ProgramMenuDir" />
+            <ComponentRef Id="StartMenuShortcut" />
+            <ComponentRef Id="DesktopShortcut" />
         </Feature>
 
-        <Icon Id="ProductIcon" SourceFile="$(var.CargoTargetBinDir)\game-accelerator.exe" />
-        <Property Id="ARPPRODUCTICON" Value="ProductIcon" />
-        <Property Id="ARPHELPLINK" Value="https://github.com/zhang-forever/Game-Accelerator" />
-    </Product>
+        <DirectoryRef Id="INSTALLFOLDER">
+            <Component Id="MainExecutable" Guid="9A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9">
+                <File Id="GameAcceleratorExe"
+                      Name="game-accelerator.exe"
+                      Source="$(var.BinaryPath)" />
+                <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+                <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
+                <RegistryValue Root="HKCU"
+                               Key="Software\mi\Game Accelerator"
+                               Name="InstallLocation"
+                               Type="string"
+                               Value="[INSTALLFOLDER]"
+                               KeyPath="yes" />
+            </Component>
+        </DirectoryRef>
+
+        <DirectoryRef Id="ApplicationProgramsFolder">
+            <Component Id="StartMenuShortcut" Guid="B2C3D4E5-F607-1829-3A4B-5C6D7E8F9012">
+                <Shortcut Id="ApplicationStartMenuShortcut"
+                          Name="Game Accelerator"
+                          Description="Game Accelerator - Lightweight Windows game booster"
+                          Target="[INSTALLFOLDER]game-accelerator.exe"
+                          WorkingDirectory="INSTALLFOLDER"
+                          Icon="ProductIcon.ico"
+                          Advertise="no" />
+                <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
+                <RegistryValue Root="HKCU"
+                               Key="Software\mi\Game Accelerator"
+                               Name="StartMenuShortcut"
+                               Type="integer"
+                               Value="1"
+                               KeyPath="yes" />
+            </Component>
+        </DirectoryRef>
+
+        <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+        <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+        <ui:WixUI Id="WixUI_InstallDir" />
+    </Package>
 </Wix>

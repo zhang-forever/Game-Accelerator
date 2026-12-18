@@ -17,7 +17,7 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
             widgets::notice(
                 ui,
                 "此页的修改会直接写入 Windows 并持续生效。一键加速的临时设置，请在「性能概览」停止并恢复。",
-                p.accent,
+                p.accent_text,
             );
             ui.add_space(14.0);
 

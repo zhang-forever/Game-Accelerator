@@ -1,16 +1,18 @@
 # Game Accelerator
 
-A Windows 10/11 tool for managing local resources and game settings, built with Rust and egui. The current local source version is **1.2.0**, with presets for VALORANT, League of Legends, and CrossFire.
+A Windows 10/11 tool for managing local resources and game settings, built with Rust and egui. The current local source version is **1.2.0**, with four competitive game presets: VALORANT, League of Legends, CrossFire, and NZM Future.
 
 [简体中文](README.md) · [GitHub Releases](https://github.com/zhang-forever/Game-Accelerator/releases) · [MIT](LICENSE)
 
-Version 1.2.0 uses a consistent dark interface in blue and gray. Performance Overview brings game presets, session controls, and resource cards of equal width together. Process Management offers category and process list views. The Save and Restore Defaults buttons stay at the bottom of Preferences. The default window is 1080×720, with a minimum size of 880×560 and scrollable page content.
+Version 1.2.0 defaults to the Ant Design light theme, and the top bar switches live between Ant Design, shadcn, Linear, and GitHub themes. Performance Overview brings game presets, session controls, and resource cards of equal width together. Process Management offers category and process list views. The Save and Restore Defaults buttons stay at the bottom of Preferences. The default window is 1080×720, with a minimum size of 880×560 and scrollable page content.
 
 ![Game Accelerator Performance Overview](docs/screenshot.png)
 
 ## Try it on your PC
 
 If you have a portable package, extract all files into a directory you can write to, then double-click `GameAccelerator\Start.cmd`. Settings live in the adjacent `data` directory. The app starts with standard user privileges; use its administrator button when a specific operation needs UAC elevation.
+
+You can also use the Windows installer (MSI): run it, choose any writable directory in the wizard (for example `D:\software\GameAccelerator`), and finish. Installation and removal need no administrator privileges, Start Menu and Desktop shortcuts are created automatically, and the app can be uninstalled from Windows Settings > Apps or Control Panel > Programs and Features.
 
 To run from this repository:
 
@@ -24,7 +26,7 @@ To run from this repository:
 3. Choose a game preset in “性能概览” (Performance Overview) or “偏好设置” (Preferences) and keep the default options for the first trial. Click “启动加速” (Start Boost) and keep the app running during your game.
 4. Click “停止并恢复原设置” (Stop and Restore Original Settings) or close the app normally after playing to restore the power plan and Windows Game Mode settings that were active before the session. Check the status messages for the result.
 
-The local source can build a 1.2.0 portable package. For GitHub downloads, check the versions and attachments listed on Releases. The older v1.0.0 EXE does not include the session restoration and defaults described here. This workflow does not require an MSI installer.
+The local source can build both a 1.2.0 portable ZIP and a Windows MSI installer. For GitHub downloads, check the versions and attachments listed on Releases. The older v1.0.0 EXE does not include the session restoration and defaults described here.
 
 ## Defaults and restoration
 
@@ -45,13 +47,15 @@ This tool manages local resources and Windows settings. FPS and online latency e
 ## Features and input requirements
 
 - Performance Overview displays CPU, memory, GPU, and process information. NVIDIA GPU utilization, temperature, and VRAM readings require an available `nvidia-smi`; other GPUs may not provide these readings.
-- Process Management offers category and process list views, with search, sorting, and confirmation before termination. Save application work first; the protected list does not establish that every third-party application can be closed safely.
+- Process Management offers category and process list views covering an expanded set of process categories, with search, sorting, and confirmation before termination. Save application work first; the protected list does not establish that every third-party application can be closed safely.
 - System Optimization offers manual power, Game Mode, and other settings. The GUI reports unavailable features or insufficient permissions.
 - Game process identification accepts an **EXE filename or full path**, such as `VALORANT-Win64-Shipping.exe`.
+- GPU Settings performs a read-only scan of common local game library directories (such as WeGame and Steam) to discover installed games without modifying those directories. Detected games can be set to the Windows high-performance GPU preference in one click, individually or all at once; other games still accept a full EXE path entered manually.
+- Preferences manages the background cleanup blacklist. Legacy or invalid entries (protected or on the allow list) are marked and can be removed with “清理无效项” (Clean Invalid Items) or “一键清空” (Clear All); long lists are collapsed by default and can be expanded.
 - Windows per-application GPU preferences require the **absolute path of an existing EXE**, such as `E:\Games\Example\game.exe`. A filename alone cannot identify the application for this setting.
 - Windows GPU preferences depend on the GPU, driver, and Windows support. Check the actual result in the GUI. CPU core parking changes, NVIDIA PowerMizer registry changes, and telemetry task disabling have been removed or disabled. The app does not launch games automatically.
 
-## Local build and portable package
+## Local build, portable package, and MSI installer
 
 ```powershell
 git clone https://github.com/zhang-forever/Game-Accelerator.git
@@ -83,7 +87,28 @@ Packaging preserves existing directories. The ZIP includes only the distribution
 
 Double-clicking the EXE also works and uses the user's configuration directory by default. `Start.cmd` passes `--config-dir "%~dp0data"` to keep portable configuration separate. Automatic tray behavior and automatic boost on startup are not implemented.
 
-The repository retains `wix/main.wxs` for installer development. MSI builds need an additional WiX environment; the current CI and local delivery workflow validate the EXE and portable ZIP.
+### MSI installer
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
+```
+
+Pass `-SkipBuild` to package an existing release build. The script reads the version from `Cargo.toml` and uses `target\release\game-accelerator.exe` (or the equivalent path under `CARGO_TARGET_DIR`), verifies that the EXE is Windows x64, builds with WiX v5, and accepts `-OutputDirectory`. Install the WiX v5 command-line tool first:
+
+```powershell
+dotnet tool install --global wix --version 5.0.2
+wix extension add -g WixToolset.UI.wixext/5.0.2
+```
+
+Default outputs:
+
+```text
+dist/
+├── GameAccelerator-1.2.0-windows-x64.msi
+└── GameAccelerator-1.2.0-windows-x64.msi.sha256
+```
+
+The MSI installs per user: the wizard accepts any writable directory and defaults to `%LOCALAPPDATA%\Programs\Game Accelerator`. It creates Start Menu and Desktop shortcuts, requires no administrator privileges, and replaces older versions through a fixed UpgradeCode. The installer definition lives in `wix/main.wxs` and the license text in `wix/License.rtf`.
 
 ## Diagnostics and troubleshooting
 
@@ -116,9 +141,9 @@ For a local GUI check, `game-accelerator.exe --smoke-test <directory>` uses the 
 
 `--window-size <widthxheight>` sets the initial window dimensions. The second command checks the minimum window layout. Captures are named `dashboard.png`, `settings.png`, `gpu.png`, `system.png`, `processes.png`, and `process-list.png`.
 
-CI runs these checks, read-only diagnostics, and portable packaging, then uploads the ZIP and checksum files. The version-tag workflow builds and publishes the EXE, ZIP, and checksums. Editing the workflow alone does not publish a release.
+CI runs these checks, read-only diagnostics, and portable and MSI packaging, then uploads the ZIP, MSI, and checksum files. The version-tag workflow builds and publishes the EXE, ZIP, MSI, and checksums. Editing the workflow alone does not publish a release.
 
-Key paths: `src/app.rs` manages the GUI and sessions, `src/config` persists settings, `src/core` wraps system operations, `src/monitor` collects metrics, `src/ui` implements pages, and `scripts/build-local.ps1` produces local deliverables.
+Key paths: `src/app.rs` manages the GUI and sessions, `src/config` persists settings, `src/core` wraps system operations, `src/monitor` collects metrics, `src/ui` implements pages, `scripts/build-local.ps1` produces the portable ZIP, and `scripts/build-installer.ps1` produces the MSI installer.
 
 When reporting a problem, include the app version, Windows version, failed action, and status message. A diagnostic report can help identify system and permission issues.
 

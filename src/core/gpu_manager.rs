@@ -1,4 +1,5 @@
 use crate::core::{command, win_encoding};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub struct GpuInfo {
@@ -113,6 +114,246 @@ pub fn force_discrete_gpu_for_game(game_exe: &str) -> Result<String, String> {
     }
 }
 
+/// Normalize a Windows graphics preference value name (a full executable
+/// path) for case-insensitive comparison against registry entries.
+pub fn normalize_gpu_path(path: &str) -> String {
+    let normalized = path
+        .trim()
+        .trim_matches('"')
+        .trim()
+        .replace('/', "\\")
+        .to_lowercase();
+    if let Some(rest) = normalized.strip_prefix(r"\\?\unc\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        normalized
+    }
+}
+
+fn is_high_perf_preference(value: &str) -> bool {
+    value.split(';').any(|part| {
+        part.trim_matches(|c: char| c.is_whitespace() || c == '\0')
+            .eq_ignore_ascii_case("GpuPreference=2")
+    })
+}
+
+#[cfg(windows)]
+const MAX_VALUE_NAME_UNITS: usize = 16_384;
+#[cfg(windows)]
+const MAX_VALUE_DATA_BYTES: usize = 64 * 1024;
+
+/// Owns an open registry key handle and closes it on every exit path.
+#[cfg(windows)]
+struct RegKeyGuard(windows_sys::Win32::System::Registry::HKEY);
+
+#[cfg(windows)]
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        // SAFETY: the guard exclusively owns a live handle returned by
+        // `RegOpenKeyExW`, so it is closed exactly once here.
+        unsafe {
+            windows_sys::Win32::System::Registry::RegCloseKey(self.0);
+        }
+    }
+}
+
+/// Read a REG_SZ value with capped buffer growth, retrying the same value
+/// index when the registry reports the buffer was too small.
+#[cfg(windows)]
+fn read_reg_sz_value(
+    key: windows_sys::Win32::System::Registry::HKEY,
+    name: &[u16],
+) -> Option<String> {
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{RegQueryValueExW, REG_SZ};
+
+    const MAX_DATA_UNITS: usize = MAX_VALUE_DATA_BYTES / 2;
+
+    let mut data_type = 0u32;
+    let mut required = 0u32;
+    // SAFETY: `key` is an open key, `name` is NUL-terminated, and the null
+    // data pointer requests the required byte count.
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null(),
+            &mut data_type,
+            std::ptr::null_mut(),
+            &mut required,
+        )
+    };
+    if (status != ERROR_SUCCESS && status != ERROR_MORE_DATA)
+        || data_type != REG_SZ
+        || required == 0
+        || required as usize > MAX_VALUE_DATA_BYTES
+    {
+        return None;
+    }
+
+    let mut units = ((required as usize).div_ceil(2) + 1).min(MAX_DATA_UNITS);
+    loop {
+        let mut data = vec![0u16; units];
+        let mut written_bytes = (data.len() * 2) as u32;
+        let mut data_type = 0u32;
+        // SAFETY: `data` is a writable buffer of `written_bytes` bytes; the
+        // API writes at most that many bytes and updates the count.
+        let status = unsafe {
+            RegQueryValueExW(
+                key,
+                name.as_ptr(),
+                std::ptr::null(),
+                &mut data_type,
+                data.as_mut_ptr().cast::<u8>(),
+                &mut written_bytes,
+            )
+        };
+        if status == ERROR_MORE_DATA {
+            let needed_bytes = (written_bytes as usize).max(data.len() * 2);
+            if needed_bytes > MAX_VALUE_DATA_BYTES || units >= MAX_DATA_UNITS {
+                return None;
+            }
+            units = (needed_bytes.div_ceil(2) + 1)
+                .max(units * 2)
+                .min(MAX_DATA_UNITS);
+            continue;
+        }
+        if status != ERROR_SUCCESS || data_type != REG_SZ {
+            return None;
+        }
+        let written = (written_bytes as usize / 2).min(data.len());
+        let len = data[..written]
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(written);
+        return Some(String::from_utf16_lossy(&data[..len]));
+    }
+}
+
+/// Read `HKCU\Software\Microsoft\DirectX\UserGpuPreferences` and return the
+/// normalized executable paths configured to use the high-performance GPU.
+#[cfg(windows)]
+pub fn read_high_perf_gpu_paths() -> HashSet<String> {
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
+    };
+
+    const SUBKEY: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
+
+    let mut paths = HashSet::new();
+    let subkey: Vec<u16> = SUBKEY.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: `subkey` is NUL-terminated UTF-16 and outlives the call, and
+    // `key` is a valid out-pointer. The guard closes the key on every exit.
+    let opened =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key) };
+    if opened != ERROR_SUCCESS {
+        return paths;
+    }
+    let key = RegKeyGuard(key);
+
+    let mut name_units = 256usize;
+    let mut index = 0u32;
+    loop {
+        let mut name = vec![0u16; name_units];
+        let mut name_len = name.len() as u32;
+        let mut value_type = 0u32;
+        let mut data_size = 0u32;
+        // SAFETY: `key.0` is an open key; `name` is writable with capacity
+        // `name_units` UTF-16 units and every out-pointer is valid.
+        let status = unsafe {
+            RegEnumValueW(
+                key.0,
+                index,
+                name.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null(),
+                &mut value_type,
+                std::ptr::null_mut(),
+                &mut data_size,
+            )
+        };
+        if status == ERROR_MORE_DATA {
+            let required = (name_len as usize).max(name_units.saturating_mul(2));
+            if required > MAX_VALUE_NAME_UNITS || name_units >= MAX_VALUE_NAME_UNITS {
+                index += 1;
+                continue;
+            }
+            name_units = required.min(MAX_VALUE_NAME_UNITS);
+            continue;
+        }
+        if status != ERROR_SUCCESS {
+            break;
+        }
+        if value_type != REG_SZ || name_len as usize >= name.len() {
+            index += 1;
+            continue;
+        }
+        name[name_len as usize] = 0;
+        if let Some(preference) = read_reg_sz_value(key.0, &name) {
+            if is_high_perf_preference(&preference) {
+                let value_name = String::from_utf16_lossy(&name[..name_len as usize]);
+                paths.insert(normalize_gpu_path(&value_name));
+            }
+        }
+        index += 1;
+    }
+    paths
+}
+
+#[cfg(not(windows))]
+pub fn read_high_perf_gpu_paths() -> HashSet<String> {
+    HashSet::new()
+}
+
+/// Set every unconfigured game in `paths` to the high-performance GPU in one
+/// batch, reporting the applied count alongside any per-path failures.
+pub fn force_discrete_gpu_for_games(paths: &[String]) -> Result<String, String> {
+    let configured = read_high_perf_gpu_paths();
+    let mut applied = 0usize;
+    let mut errors = Vec::new();
+    let mut seen = HashSet::new();
+    for path in paths {
+        let key = normalize_gpu_path(path);
+        if key.is_empty() || !seen.insert(key.clone()) || configured.contains(&key) {
+            continue;
+        }
+        match force_discrete_gpu_for_game(path) {
+            Ok(_) => applied += 1,
+            Err(error) => {
+                let label = Path::new(path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(path.as_str());
+                errors.push(format!("{label}：{error}"));
+            }
+        }
+    }
+    if applied == 0 && !errors.is_empty() {
+        return Err(format!("未能设置任何游戏：{}", errors.join("；")));
+    }
+    if errors.is_empty() {
+        if applied == 0 {
+            Ok("所选游戏均已设置为高性能显卡".to_string())
+        } else {
+            Ok(format!(
+                "已为 {} 个游戏设置高性能显卡，重新启动游戏后生效",
+                applied
+            ))
+        }
+    } else {
+        Ok(format!(
+            "⚠ 已为 {} 个游戏设置高性能显卡；{} 项失败：{}",
+            applied,
+            errors.len(),
+            errors.join("；")
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +387,39 @@ mod tests {
         std::fs::remove_file(&executable).unwrap();
         assert!(result.is_ok());
         assert!(result.unwrap().is_absolute());
+    }
+
+    #[test]
+    fn normalize_gpu_path_strips_prefixes_quotes_and_case() {
+        assert_eq!(
+            normalize_gpu_path(
+                r#" "\\?\F:\WeGameApps\无畏契约(2001715)\VALORANT-Win64-Shipping.exe" "#
+            ),
+            r"f:\wegameapps\无畏契约(2001715)\valorant-win64-shipping.exe"
+        );
+        assert_eq!(
+            normalize_gpu_path("D:/Games/Hero League/LEAGUE OF LEGENDS.EXE"),
+            r"d:\games\hero league\league of legends.exe"
+        );
+        assert_eq!(
+            normalize_gpu_path(r"\\?\UNC\server\share\Game.exe"),
+            r"\\server\share\game.exe"
+        );
+        assert_eq!(
+            normalize_gpu_path(r"\\?\unc\server\share\Game.exe"),
+            r"\\server\share\game.exe"
+        );
+    }
+
+    #[test]
+    fn high_perf_preference_matches_registry_value_tokens() {
+        assert!(is_high_perf_preference("GpuPreference=2;"));
+        assert!(is_high_perf_preference("gpupreference=2"));
+        assert!(is_high_perf_preference("AutoHDR=1; GpuPreference=2; "));
+        assert!(is_high_perf_preference("GpuPreference=2\0"));
+        assert!(is_high_perf_preference("AutoHDR=1;GpuPreference=2\0"));
+        assert!(!is_high_perf_preference("GpuPreference=1;"));
+        assert!(!is_high_perf_preference("GpuPreference=0;"));
+        assert!(!is_high_perf_preference(""));
     }
 }

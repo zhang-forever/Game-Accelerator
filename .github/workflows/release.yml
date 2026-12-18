@@ -70,6 +70,20 @@ jobs:
         shell: pwsh
         run: .\scripts\build-local.ps1 -SkipBuild
 
+      - name: Install WiX toolset
+        shell: pwsh
+        run: |
+          dotnet tool update --global wix --version 5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "dotnet tool update failed with exit code $LASTEXITCODE." }
+          $toolsDir = Join-Path $env:USERPROFILE '.dotnet\tools'
+          $toolsDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $toolsDir 'wix.exe') extension add -g WixToolset.UI.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "wix extension add failed with exit code $LASTEXITCODE." }
+
+      - name: Build MSI installer
+        shell: pwsh
+        run: .\scripts\build-installer.ps1 -SkipBuild
+
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -77,6 +91,8 @@ jobs:
             dist/GameAccelerator/game-accelerator.exe
             dist/GameAccelerator-*-windows-x64.zip
             dist/GameAccelerator-*-windows-x64.zip.sha256
+            dist/GameAccelerator-*-windows-x64.msi
+            dist/GameAccelerator-*-windows-x64.msi.sha256
             dist/GameAccelerator/SHA256SUMS.txt
           fail_on_unmatched_files: true
           generate_release_notes: true

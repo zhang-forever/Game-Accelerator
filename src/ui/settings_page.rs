@@ -1,14 +1,9 @@
 use super::{theme, widgets};
 use crate::app::{GameAcceleratorApp, Page};
+use crate::core::game_scanner::{KnownGamePreset, KNOWN_GAMES};
 use crate::core::process_manager::{
     is_protected_process, matches_process_name, normalize_exe_name,
 };
-
-const GAME_PRESETS: [(&str, &str, &str); 3] = [
-    ("无畏契约", "VALORANT", "VALORANT-Win64-Shipping.exe"),
-    ("英雄联盟", "LEAGUE OF LEGENDS", "League of Legends.exe"),
-    ("穿越火线", "CROSSFIRE", "crossfire.exe"),
-];
 
 pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     let p = theme::current(ui.ctx());
@@ -35,34 +30,42 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                 ui.set_min_width(ui.available_width());
                 widgets::section_header(ui, "常玩的游戏");
 
-                let selected_file =
-                    normalize_exe_name(app.config.selected_game.as_deref().unwrap_or_default());
-                let mut selected_preset = None;
-
-                if ui.available_width() >= 440.0 {
-                    ui.columns(3, |columns| {
-                        for (index, &(name, subtitle, exe)) in GAME_PRESETS.iter().enumerate() {
-                            let selected = selected_file == normalize_exe_name(exe);
-                            if preset_button(&mut columns[index], name, subtitle, selected) {
-                                selected_preset = Some(exe);
+                let selected_game = app.config.selected_game.clone().unwrap_or_default();
+                let mut selected_preset: Option<&KnownGamePreset> = None;
+                let presets: Vec<&KnownGamePreset> = KNOWN_GAMES
+                    .iter()
+                    .filter(|preset| preset.is_competitive)
+                    .collect();
+                let column_count = if ui.available_width() >= 700.0 { 4 } else { 2 };
+                for chunk in presets.chunks(column_count) {
+                    ui.columns(column_count, |columns| {
+                        for (index, preset) in chunk.iter().enumerate() {
+                            if index >= columns.len() {
+                                break;
+                            }
+                            let installed = app
+                                .detected_games
+                                .iter()
+                                .find(|game| game.id == preset.id)
+                                .map(|game| game.exe_path.display().to_string());
+                            if preset_button(
+                                &mut columns[index],
+                                preset.display_name,
+                                preset.subtitle,
+                                preset.matches_exe(&selected_game),
+                                installed.as_deref(),
+                            ) {
+                                selected_preset = Some(*preset);
                             }
                         }
                     });
-                } else {
-                    for &(name, subtitle, exe) in &GAME_PRESETS {
-                        let selected = selected_file == normalize_exe_name(exe);
-                        if preset_button(ui, name, subtitle, selected) {
-                            selected_preset = Some(exe);
-                        }
-                        ui.add_space(6.0);
-                    }
+                    ui.add_space(6.0);
                 }
 
-                if let Some(exe) = selected_preset {
-                    let changed = selected_file != normalize_exe_name(exe);
-                    if changed {
+                if let Some(preset) = selected_preset {
+                    if !preset.matches_exe(&selected_game) {
                         let had_background_cleanup = app.config.kill_background_processes;
-                        app.config.select_competitive_game(exe);
+                        app.config.select_competitive_game(preset.exe_name);
                         app.save_config();
                         if had_background_cleanup {
                             app.settings_status = Some(
@@ -74,12 +77,12 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                 }
 
                 ui.add_space(14.0);
-                let current_game = app.config.selected_game.as_deref().unwrap_or_default();
-                let current_file = normalize_exe_name(current_game);
-                let current_name = GAME_PRESETS
+                let current_game = app.config.selected_game.clone().unwrap_or_default();
+                let current_file = normalize_exe_name(&current_game);
+                let current_name = KNOWN_GAMES
                     .iter()
-                    .find(|(_, _, exe)| current_file == normalize_exe_name(exe))
-                    .map(|(name, _, _)| *name)
+                    .find(|preset| preset.matches_exe(&current_game))
+                    .map(|preset| preset.display_name)
                     .unwrap_or(if current_file.is_empty() {
                         "尚未选择"
                     } else {
@@ -91,7 +94,7 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                             .size(12.0)
                             .color(p.text_secondary),
                     );
-                    widgets::status_badge(ui, current_name, p.accent);
+                    widgets::status_badge(ui, current_name, p.accent_text);
                 });
                 ui.add_space(8.0);
                 ui.label(
@@ -223,6 +226,7 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     });
 
     if let Some(status) = &app.settings_status {
+        let p = theme::current(ui.ctx());
         ui.add_space(8.0);
         widgets::notice(
             ui,
@@ -238,24 +242,71 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
 
 fn blacklist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     let p = theme::current(ui.ctx());
+    let whitelist = app.config.whitelist.clone();
+    let is_ineffective =
+        |name: &str| is_protected_process(name) || matches_process_name(name, &whitelist);
+    let mut names: Vec<String> = app.config.blacklist.iter().cloned().collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    let total = names.len();
+    let invalid_count = names.iter().filter(|name| is_ineffective(name)).count();
+
+    let mut cleanup_invalid = false;
+    let mut clear_all = false;
     ui.horizontal_wrapped(|ui| {
         ui.label(
-            egui::RichText::new("清理名单")
+            egui::RichText::new(format!("清理名单 ({} 项)", total))
                 .size(12.5)
                 .strong()
                 .color(p.text_primary),
         );
-        ui.label(
-            egui::RichText::new("仅在开启「关闭后台进程」且启动加速时生效")
-                .size(11.0)
-                .color(p.text_dim),
-        );
+        if invalid_count > 0 {
+            widgets::status_badge(
+                ui,
+                &format!("含 {} 项受保护/白名单", invalid_count),
+                p.warning,
+            );
+            let cleanup = egui::Button::new(
+                egui::RichText::new("清理无效项")
+                    .size(11.5)
+                    .color(p.warning),
+            )
+            .fill(p.warning_bg)
+            .stroke(egui::Stroke::new(1.0, theme::with_alpha(p.warning, 80)))
+            .rounding(egui::Rounding::same(6.0))
+            .min_size(egui::vec2(78.0, 24.0));
+            if ui.add(cleanup).clicked() {
+                clear_all = false;
+                cleanup_invalid = true;
+            }
+        }
+        if total > 0 {
+            let clear = egui::Button::new(
+                egui::RichText::new("一键清空")
+                    .size(11.5)
+                    .color(p.text_secondary),
+            )
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(1.0, p.card_border))
+            .rounding(egui::Rounding::same(6.0))
+            .min_size(egui::vec2(70.0, 24.0));
+            if ui.add(clear).clicked() {
+                cleanup_invalid = false;
+                clear_all = true;
+            }
+        }
     });
+    ui.add_space(3.0);
+    ui.label(
+        egui::RichText::new("仅在开启「关闭后台进程」且启动加速时生效")
+            .size(11.0)
+            .color(p.text_dim),
+    );
     ui.add_space(8.0);
 
     let mut remove = None;
-    let mut names: Vec<String> = app.config.blacklist.iter().cloned().collect();
-    names.sort_by_key(|name| name.to_lowercase());
+    let mut toggle_expand = false;
+    let collapsed = total > 6 && !app.settings_blacklist_expanded;
+    let visible_count = if collapsed { 6 } else { total };
     if names.is_empty() {
         ui.label(
             egui::RichText::new("尚未添加清理名单")
@@ -264,14 +315,19 @@ fn blacklist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
         );
     } else {
         ui.horizontal_wrapped(|ui| {
-            for name in names {
+            for name in names.iter().take(visible_count) {
+                let ineffective = is_ineffective(name);
                 let mut text = egui::text::LayoutJob::default();
                 text.append(
-                    &name,
+                    name,
                     0.0,
                     egui::TextFormat {
                         font_id: egui::FontId::proportional(11.5),
-                        color: p.text_secondary,
+                        color: if ineffective {
+                            p.warning
+                        } else {
+                            p.text_secondary
+                        },
                         ..Default::default()
                     },
                 );
@@ -285,14 +341,44 @@ fn blacklist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     },
                 );
                 let pill = egui::Button::new(text)
-                    .fill(p.surface)
-                    .stroke(egui::Stroke::new(1.0, p.card_border))
+                    .fill(if ineffective { p.warning_bg } else { p.surface })
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        if ineffective {
+                            theme::with_alpha(p.warning, 75)
+                        } else {
+                            p.card_border
+                        },
+                    ))
                     .rounding(egui::Rounding::same(8.0));
-                if ui.add(pill).on_hover_text("从清理名单移除").clicked() {
+                let response = ui.add(pill);
+                let response = if ineffective {
+                    response.on_hover_text("受保护或已在白名单中，加速时不会关闭")
+                } else {
+                    response.on_hover_text("从清理名单移除")
+                };
+                if response.clicked() {
                     remove = Some(name.clone());
                 }
             }
         });
+        if total > 6 {
+            ui.add_space(4.0);
+            let label = if app.settings_blacklist_expanded {
+                "收起 ▲".to_string()
+            } else {
+                format!("展开其余 {} 项 ▼", total - 6)
+            };
+            let toggle =
+                egui::Button::new(egui::RichText::new(label).size(11.5).color(p.accent_text))
+                    .fill(egui::Color32::TRANSPARENT)
+                    .stroke(egui::Stroke::NONE)
+                    .rounding(egui::Rounding::same(6.0))
+                    .min_size(egui::vec2(96.0, 22.0));
+            if ui.add(toggle).clicked() {
+                toggle_expand = true;
+            }
+        }
     }
 
     ui.add_space(8.0);
@@ -320,6 +406,37 @@ fn blacklist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
         }
     });
 
+    if toggle_expand {
+        app.settings_blacklist_expanded = !app.settings_blacklist_expanded;
+    }
+    if cleanup_invalid {
+        let before = app.config.blacklist.len();
+        app.config.blacklist.retain(|entry| !is_ineffective(entry));
+        let removed = before - app.config.blacklist.len();
+        app.settings_blacklist_expanded = false;
+        app.sync_process_list_flags();
+        app.save_config();
+        if app
+            .settings_status
+            .as_deref()
+            .is_some_and(|status| status.starts_with('✓'))
+        {
+            app.settings_status = Some(format!("✓ 已清理 {removed} 项无效名单"));
+        }
+    }
+    if clear_all {
+        app.config.blacklist.clear();
+        app.settings_blacklist_expanded = false;
+        app.sync_process_list_flags();
+        app.save_config();
+        if app
+            .settings_status
+            .as_deref()
+            .is_some_and(|status| status.starts_with('✓'))
+        {
+            app.settings_status = Some("✓ 已清空清理名单".to_string());
+        }
+    }
     if let Some(name) = remove {
         let name = normalize_exe_name(&name);
         app.config
@@ -346,7 +463,13 @@ fn blacklist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     }
 }
 
-fn preset_button(ui: &mut egui::Ui, name: &str, subtitle: &str, selected: bool) -> bool {
+fn preset_button(
+    ui: &mut egui::Ui,
+    name: &str,
+    subtitle: &str,
+    selected: bool,
+    installed_path: Option<&str>,
+) -> bool {
     let p = theme::current(ui.ctx());
     let mut text = egui::text::LayoutJob::default();
     text.append(
@@ -363,21 +486,51 @@ fn preset_button(ui: &mut egui::Ui, name: &str, subtitle: &str, selected: bool) 
         0.0,
         egui::TextFormat {
             font_id: egui::FontId::proportional(11.0),
-            color: if selected { p.accent } else { p.text_secondary },
+            color: if selected {
+                p.accent_text
+            } else {
+                p.text_secondary
+            },
             ..Default::default()
         },
     );
-    ui.add_sized(
-        egui::vec2(ui.available_width(), 76.0),
+    if let Some(path) = installed_path {
+        text.append(
+            &format!("\n{}", installed_hint(path)),
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(10.0),
+                color: p.success,
+                ..Default::default()
+            },
+        );
+    }
+    let response = ui.add_sized(
+        egui::vec2(ui.available_width(), 82.0),
         egui::Button::new(text)
-            .fill(if selected { p.accent_bg } else { p.surface })
+            .fill(if selected { p.accent_bg } else { p.card_bg })
             .stroke(egui::Stroke::new(
                 1.0,
-                if selected { p.accent } else { p.card_border },
+                if selected { p.accent } else { p.divider },
             ))
             .rounding(egui::Rounding::same(12.0)),
-    )
-    .clicked()
+    );
+    let response = if let Some(path) = installed_path {
+        response.on_hover_text(format!("已检测到安装路径：{path}"))
+    } else {
+        response
+    };
+    response.clicked()
+}
+
+fn installed_hint(path: &str) -> String {
+    let mut chars = path.chars();
+    match (chars.next(), chars.next()) {
+        (Some(drive), Some(':')) if drive.is_ascii_alphabetic() => {
+            format!("已安装 · {}:", drive.to_ascii_uppercase())
+        }
+        _ => "已安装".to_string(),
+    }
 }
 
 fn config_row(ui: &mut egui::Ui, checked: &mut bool, title: &str, description: &str) -> bool {

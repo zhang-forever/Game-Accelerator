@@ -2,6 +2,7 @@ pub mod command;
 pub mod disk_optimizer;
 pub mod elevation;
 pub mod game_mode;
+pub mod game_scanner;
 pub mod gpu_manager;
 pub mod power_manager;
 pub mod process_category;

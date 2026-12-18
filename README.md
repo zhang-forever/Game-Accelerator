@@ -1,16 +1,18 @@
 # Game Accelerator · 游戏加速器
 
-Windows 10/11 本机资源与游戏设置管理工具，使用 Rust 和 egui。当前本地源码版本为 **1.2.0**，提供无畏契约、英雄联盟、穿越火线预设。
+Windows 10/11 本机资源与游戏设置管理工具，使用 Rust 和 egui。当前本地源码版本为 **1.2.0**，提供无畏契约、英雄联盟、穿越火线、逆战：未来四款竞技游戏预设。
 
 [English](README.en.md) · [GitHub Releases](https://github.com/zhang-forever/Game-Accelerator/releases) · [MIT](LICENSE)
 
-1.2.0 采用统一的深色蓝灰界面。「性能概览」首页集中显示游戏预设、会话入口和等宽资源卡；「进程管理」提供分类概览与进程列表两种视图。「偏好设置」的保存与恢复默认按钮固定在底部。默认窗口为 1080×720，最小支持 880×560，页面内容可滚动查看。
+1.2.0 默认使用 Ant Design 浅色主题，顶部栏可实时切换 Ant Design、shadcn、Linear、GitHub 四套主题。「性能概览」首页集中显示游戏预设、会话入口和等宽资源卡；「进程管理」提供分类概览与进程列表两种视图；「偏好设置」的保存与恢复默认按钮固定在底部。默认窗口为 1080×720，最小支持 880×560，页面内容可滚动查看。
 
 ![Game Accelerator 性能概览](docs/screenshot.png)
 
 ## 在自己的电脑上试用
 
 如果已拿到便携包，完整解压到自己可写的目录，双击 `GameAccelerator\Start.cmd`。配置保存在同目录的 `data` 中；启动时使用普通用户权限，需要额外权限的操作可通过界面里的管理员按钮请求 UAC。
+
+也可以使用 Windows 安装包（MSI）：双击后按向导选择任意可写目录（例如 `D:\software\GameAccelerator`），安装和卸载均无需管理员权限，会自动创建开始菜单与桌面快捷方式，并可在 Windows“设置 → 应用”或“控制面板 → 程序和功能”中卸载。
 
 从本仓库运行：
 
@@ -24,7 +26,7 @@ Windows 10/11 本机资源与游戏设置管理工具，使用 Rust 和 egui。�
 3. 在「性能概览」首页或「偏好设置」中选择游戏预设，先保留默认开关。点击「启动加速」，游戏期间保持软件运行。
 4. 游戏结束后点击「停止并恢复原设置」或正常关闭软件，恢复本次会话修改前的电源计划和 Windows 游戏模式。查看状态提示确认操作结果。
 
-本地源码可构建 1.2.0 的便携包，GitHub 下载文件与版本以 Releases 的实际附件为准。旧版 v1.0.0 的 EXE 不包含本文的会话恢复和默认行为。当前流程不要求 MSI 安装包。
+本地源码可构建 1.2.0 的便携 ZIP 和 Windows MSI 安装包，GitHub 下载文件与版本以 Releases 的实际附件为准。旧版 v1.0.0 的 EXE 不包含本文的会话恢复和默认行为。
 
 ## 默认行为与恢复范围
 
@@ -40,18 +42,20 @@ Windows 10/11 本机资源与游戏设置管理工具，使用 Rust 和 egui。�
 
 正常停止或退出会执行会话恢复。强制结束进程、断电或程序崩溃时，恢复不能保证完成；检查 Windows 的电源与游戏模式设置。高性能电源可能增加耗电、风扇噪声和温度，按电脑实际负载选择。
 
-该工具管理本机资源与 Windows 设置。帧率和联机延迟效果需要在实际电脑和游戏中测量，项目没有游戏厂商的反作弊兼容认证。首次试用三款竞技游戏时保持默认选项。
+该工具管理本机资源与 Windows 设置。帧率和联机延迟效果需要在实际电脑和游戏中测量，项目没有游戏厂商的反作弊兼容认证。首次试用这四款竞技游戏时保持默认选项。
 
 ## 功能与输入要求
 
 - 「性能概览」显示 CPU、内存、显卡和进程信息；NVIDIA GPU 使用率、温度和显存信息依赖可用的 `nvidia-smi`，其他显卡可能没有这些读数。
-- 「进程管理」支持分类概览与进程列表，保留搜索、排序和关闭前确认。结束前保存对应应用中的工作，系统保护列表并不保证每个第三方应用都可关闭。
+- 「进程管理」支持分类概览与进程列表，分类覆盖更完整的进程类别，保留搜索、排序和关闭前确认。结束前保存对应应用中的工作，系统保护列表并不保证每个第三方应用都可关闭。
 - 「系统优化」提供电源、游戏模式等手动设置；界面会报告权限或系统功能不可用的情况。
 - 游戏进程识别可输入 **EXE 文件名或完整路径**，例如 `VALORANT-Win64-Shipping.exe`。
+- 「显卡设置」页只读扫描本机常见游戏库目录（如 WeGame、Steam），自动发现已安装游戏而不修改这些目录；检测到的游戏可一键设为 Windows 高性能显卡首选项，也可对全部未配置游戏批量设置，其他游戏仍可手动输入 EXE 完整路径。
+- 「偏好设置」可管理后台清理黑名单，历史遗留或已失效的条目（受保护或在允许列表中）会单独标记，支持“清理无效项”和“一键清空”；条目较多时默认折叠，可展开查看。
 - Windows GPU 首选项必须输入 **已经存在的 EXE 绝对路径**，例如 `E:\Games\Example\game.exe`。只写文件名不能正确定位 Windows 的每应用显卡设置。
 - Windows GPU 首选项取决于显卡、驱动和 Windows 支持，按界面实际结果判断。CPU 核心停车修改、NVIDIA PowerMizer 注册表修改和遥测任务停用已移除或停用。软件不会自动启动游戏。
 
-## 本地构建与便携包
+## 本地构建、便携包与 MSI 安装包
 
 ```powershell
 git clone https://github.com/zhang-forever/Game-Accelerator.git
@@ -83,7 +87,28 @@ dist/
 
 直接双击 EXE 也可以运行，配置默认使用用户的配置目录。`Start.cmd` 指定 `--config-dir "%~dp0data"`，让便携包使用独立配置。没有自动托盘或启动时自动加速功能。
 
-仓库保留 `wix/main.wxs` 作为安装包开发参考；MSI 需要额外的 WiX 构建环境，当前 CI 和本地交付流程只验证 EXE 与便携 ZIP。
+### MSI 安装包
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
+```
+
+已有发布构建时可加 `-SkipBuild`。脚本读取 `Cargo.toml` 版本与 `target\release\game-accelerator.exe`（同样支持 `CARGO_TARGET_DIR`），校验 EXE 为 Windows x64 后调用 WiX v5 构建，同样支持 `-OutputDirectory`。需要先安装 WiX v5 命令行工具：
+
+```powershell
+dotnet tool install --global wix --version 5.0.2
+wix extension add -g WixToolset.UI.wixext/5.0.2
+```
+
+默认输出：
+
+```text
+dist/
+├── GameAccelerator-1.2.0-windows-x64.msi
+└── GameAccelerator-1.2.0-windows-x64.msi.sha256
+```
+
+MSI 为按用户安装（per-user），安装向导可选择任意可写目录，默认位于 `%LOCALAPPDATA%\Programs\Game Accelerator`；创建开始菜单与桌面快捷方式，无需管理员权限，升级时按固定 UpgradeCode 自动替换旧版本。安装包定义位于 `wix/main.wxs`，许可证文本位于 `wix/License.rtf`。
 
 ## 诊断与常见问题
 
@@ -116,9 +141,9 @@ cargo build --locked --release
 
 `--window-size <宽x高>` 可指定初始窗口尺寸。上面的第二条命令用于检查最小窗口布局。截图文件为 `dashboard.png`、`settings.png`、`gpu.png`、`system.png`、`processes.png` 和 `process-list.png`。
 
-CI 执行这些检查、只读诊断和便携包构建，上传 ZIP 及校验文件。版本标签工作流会构建并发布 EXE、ZIP 和校验文件；修改工作流本身不会发布新版本。
+CI 执行这些检查、只读诊断、便携包与 MSI 安装包构建，上传 ZIP、MSI 及校验文件。版本标签工作流会构建并发布 EXE、ZIP、MSI 和校验文件；修改工作流本身不会发布新版本。
 
-主要目录：`src/app.rs` 管理界面与会话，`src/config` 保存配置，`src/core` 封装系统操作，`src/monitor` 采集监控数据，`src/ui` 提供各页面，`scripts/build-local.ps1` 生成本地交付物。
+主要目录：`src/app.rs` 管理界面与会话，`src/config` 保存配置，`src/core` 封装系统操作，`src/monitor` 采集监控数据，`src/ui` 提供各页面，`scripts/build-local.ps1` 生成便携 ZIP，`scripts/build-installer.ps1` 生成 MSI 安装包。
 
 问题反馈请附版本、Windows 版本、失败动作与状态提示；诊断报告可帮助定位系统与权限问题。
 

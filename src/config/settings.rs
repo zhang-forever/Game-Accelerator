@@ -298,14 +298,27 @@ mod tests {
     #[test]
     fn ui_theme_defaults_for_older_configs_and_round_trips_every_theme() {
         let legacy: AppConfig = toml::from_str("selected_game = 'crossfire.exe'").unwrap();
-        assert_eq!(legacy.ui_theme, UiTheme::FluentDark);
+        assert_eq!(legacy.ui_theme, UiTheme::AntDesignLight);
 
         let mut config = AppConfig::default();
-        assert_eq!(config.ui_theme, UiTheme::FluentDark);
+        assert_eq!(config.ui_theme, UiTheme::AntDesignLight);
         for theme in UiTheme::ALL {
             config.ui_theme = theme;
             let saved = toml::to_string_pretty(&config).unwrap();
             assert_eq!(toml::from_str::<AppConfig>(&saved).unwrap().ui_theme, theme);
+        }
+
+        for (alias, expected) in [
+            ("FluentDark", UiTheme::GitHubDark),
+            ("ShadcnDark", UiTheme::ShadcnLight),
+            ("CatppuccinMocha", UiTheme::LinearDark),
+        ] {
+            let migrated: AppConfig = toml::from_str(&format!("ui_theme = '{alias}'"))
+                .unwrap_or_else(|_| panic!("legacy theme alias {alias} should deserialize"));
+            assert_eq!(
+                migrated.ui_theme, expected,
+                "legacy theme alias {alias} should map to the replacement theme"
+            );
         }
     }
 

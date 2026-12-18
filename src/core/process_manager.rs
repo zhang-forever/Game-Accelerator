@@ -42,6 +42,10 @@ const SYSTEM_PROCESSES: &[&str] = &[
     "securityhealthservice.exe",
     "securityhealthsystray.exe",
     "sgrmbroker.exe",
+    "lsaiso.exe",
+    "dashost.exe",
+    "nvdisplay.container.exe",
+    "wmiprvse.exe",
 ];
 
 const COMPETITIVE_GAME_PROCESSES: &[&str] = &[
@@ -56,6 +60,7 @@ const COMPETITIVE_GAME_PROCESSES: &[&str] = &[
     "crossfire.exe",
     "crossfire_x64.exe",
     "cf.exe",
+    "nzmclient.exe",
     "cf64.exe",
     "client.exe",
     "client64.exe",
@@ -111,6 +116,9 @@ const GAME_SUPPORT_PROCESSES: &[&str] = &[
     "origin.exe",
     "ubisoftconnect.exe",
     "uplay.exe",
+    "sguard64.exe",
+    "sguard32.exe",
+    "sguardsvc64.exe",
 ];
 
 const VOICE_PROCESSES: &[&str] = &[
@@ -213,6 +221,7 @@ pub fn is_protected_process(name: &str) -> bool {
         // Service suffixes differ among Tencent game/anti-cheat releases.
         || normalize_exe_name(name).starts_with("tensafe")
         || normalize_exe_name(name).starts_with("ace-")
+        || normalize_exe_name(name).starts_with("sguard")
 }
 
 fn validate_process_identity(expected: &str, current: &str) -> Result<(), String> {
@@ -536,6 +545,21 @@ mod tests {
             assert!(is_protected_process(name), "{name}");
         }
         assert!(!is_protected_process("chrome.exe"));
+    }
+
+    #[test]
+    fn sguard_and_critical_os_daemons_are_hard_protected() {
+        for name in [
+            "sguard64.exe",
+            "sguard32.exe",
+            "sguardsvc64.exe",
+            "lsaiso.exe",
+            "dashost.exe",
+            "nvdisplay.container.exe",
+            "wmiprvse.exe",
+        ] {
+            assert!(is_protected_process(name), "{name}");
+        }
     }
 
     #[test]

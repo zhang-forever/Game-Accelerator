@@ -1,9 +1,11 @@
 use crate::config::AppConfig;
+use crate::core::game_scanner::DetectedGame;
 use crate::core::{BoostResult, BoostSession};
 use crate::monitor::{MonitorControl, SystemStats};
 use crate::ui::theme::{self, UiTheme};
 use crate::ui::{dashboard, gpu_page, process_page, settings_page, system_opt_page};
 use parking_lot::Mutex;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -13,6 +15,7 @@ type ProcessUpdate = (
     Vec<crate::core::process_manager::ProcessInfo>,
     Option<String>,
 );
+type GameScanUpdate = (Vec<DetectedGame>, HashSet<String>, u64);
 
 /// Navigation pages available in the application sidebar.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,6 +78,12 @@ pub struct GameAcceleratorApp {
     pub boost_session_running: bool,
     pub boost_started_at: Option<Instant>,
     pub blacklist_input: String,
+    pub settings_blacklist_expanded: bool,
+    pub detected_games: Vec<DetectedGame>,
+    pub high_perf_gpu_paths: HashSet<String>,
+    pub game_scan_busy: bool,
+    pub game_scan_initialized: bool,
+    game_scan_generation: u64,
     boost_channel: BackgroundResult<BoostUpdate>,
     action_channel: BackgroundResult<ActionUpdate>,
     monitor_control: Arc<MonitorControl>,
@@ -82,6 +91,7 @@ pub struct GameAcceleratorApp {
     exit_ready: bool,
     smoke_test: Option<crate::smoke_test::SmokeTest>,
     process_channel: BackgroundResult<ProcessUpdate>,
+    game_scan_channel: BackgroundResult<GameScanUpdate>,
 }
 
 enum BoostUpdate {
@@ -155,7 +165,7 @@ impl GameAcceleratorApp {
             crate::monitor::run_monitor(stats_clone, control_clone);
         });
 
-        Self {
+        let mut app = Self {
             current_page: Page::Dashboard,
             stats,
             config,
@@ -182,12 +192,53 @@ impl GameAcceleratorApp {
             boost_session_running: false,
             boost_started_at: None,
             blacklist_input: String::new(),
+            settings_blacklist_expanded: false,
+            detected_games: Vec::new(),
+            high_perf_gpu_paths: HashSet::new(),
+            game_scan_busy: false,
+            game_scan_initialized: false,
+            game_scan_generation: 0,
             action_channel: Arc::new(Mutex::new(None)),
             monitor_control,
             close_after_work: false,
             exit_ready: false,
             smoke_test: smoke_directory.map(crate::smoke_test::SmokeTest::new),
             process_channel: Arc::new(Mutex::new(None)),
+            game_scan_channel: Arc::new(Mutex::new(None)),
+        };
+        app.refresh_detected_games();
+        app
+    }
+
+    /// Start a read-only background scan of local game libraries and the
+    /// current Windows high-performance GPU preferences.
+    pub fn refresh_detected_games(&mut self) {
+        if self.close_after_work || self.exit_ready || self.game_scan_busy {
+            return;
+        }
+        self.game_scan_busy = true;
+        self.game_scan_generation = self.game_scan_generation.wrapping_add(1);
+        let generation = self.game_scan_generation;
+        let channel = self.game_scan_channel.clone();
+        std::thread::spawn(move || {
+            let games = crate::core::game_scanner::scan_local_games();
+            let paths = crate::core::gpu_manager::read_high_perf_gpu_paths();
+            *channel.lock() = Some((games, paths, generation));
+        });
+    }
+
+    fn poll_game_scan(&mut self) {
+        let update = self.game_scan_channel.lock().take();
+        if let Some((games, paths, generation)) = update {
+            self.game_scan_busy = false;
+            if generation != self.game_scan_generation {
+                // A newer GPU preference write invalidated this snapshot.
+                self.refresh_detected_games();
+                return;
+            }
+            self.detected_games = games;
+            self.high_perf_gpu_paths = paths;
+            self.game_scan_initialized = true;
         }
     }
 
@@ -349,13 +400,19 @@ impl GameAcceleratorApp {
         let done = self.action_channel.lock().take();
         if let Some((target, result)) = done {
             let status = Some(match result {
-                Ok(message) if message.starts_with('✓') => message,
+                Ok(message) if message.starts_with(['✓', '⚠']) => message,
                 Ok(message) => format!("✓ {}", message),
                 Err(error) => format!("⚠ {}", error),
             });
             match target {
                 ActionTarget::System => self.sysopt_status = status,
-                ActionTarget::Gpu => self.gpu_status = status,
+                ActionTarget::Gpu => {
+                    self.gpu_status = status;
+                    self.game_scan_generation = self.game_scan_generation.wrapping_add(1);
+                    if !self.game_scan_busy {
+                        self.refresh_detected_games();
+                    }
+                }
             }
             self.action_busy = false;
             self.monitor_control.request_refresh();
@@ -448,7 +505,7 @@ impl GameAcceleratorApp {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let p = theme::current(ui.ctx());
         ui.horizontal(|ui| {
-            let left_width = (ui.available_width() - 420.0).max(140.0);
+            let left_width = (ui.available_width() - 385.0).max(140.0);
             ui.vertical(|ui| {
                 ui.set_width(left_width);
                 ui.set_max_width(left_width);
@@ -492,46 +549,49 @@ impl GameAcceleratorApp {
 
                 egui::Frame::none()
                     .fill(p.surface)
-                    .stroke(egui::Stroke::new(1.0, p.card_border))
+                    .stroke(egui::Stroke::new(1.0, p.divider))
                     .rounding(egui::Rounding::same(8.0))
                     .inner_margin(egui::Margin::same(2.0))
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
-                        ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
-                        ui.spacing_mut().interact_size.y = 24.0;
-                        ui.with_layout(
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                for choice in UiTheme::ALL {
-                                let selected = self.config.ui_theme == choice;
-                                let button = egui::Button::new(
-                                    egui::RichText::new(choice.label()).size(11.5).color(
-                                        if selected {
-                                            p.accent
-                                        } else {
-                                            p.text_secondary
-                                        },
-                                    ),
-                                )
-                                .fill(if selected {
-                                    p.accent_bg
+                        ui.spacing_mut().button_padding = egui::vec2(7.0, 3.0);
+                        ui.spacing_mut().interact_size.y = 26.0;
+                        // In the inherited right-to-left flow, iterating the
+                        // themes in reverse keeps them left-to-right on screen.
+                        for choice in UiTheme::ALL.into_iter().rev() {
+                            let selected = self.config.ui_theme == choice;
+                            let fill = if selected {
+                                if p.is_dark {
+                                    p.surface_hover
                                 } else {
-                                    egui::Color32::TRANSPARENT
-                                })
-                                .stroke(if selected {
-                                    egui::Stroke::new(1.0, p.accent)
-                                } else {
-                                    egui::Stroke::NONE
-                                })
-                                .rounding(egui::Rounding::same(6.0))
-                                .min_size(egui::vec2(72.0, 26.0));
-                                if ui.add(button).clicked() && !selected {
-                                    self.config.ui_theme = choice;
-                                    theme::apply(ui.ctx(), choice);
-                                    self.save_config();
+                                    p.card_bg
                                 }
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            };
+                            let button = egui::Button::new(
+                                egui::RichText::new(choice.label()).size(11.5).color(
+                                    if selected {
+                                        p.text_primary
+                                    } else {
+                                        p.text_secondary
+                                    },
+                                ),
+                            )
+                            .fill(fill)
+                            .stroke(if selected {
+                                egui::Stroke::new(1.0, p.card_border)
+                            } else {
+                                egui::Stroke::NONE
+                            })
+                            .rounding(egui::Rounding::same(6.0))
+                            .min_size(egui::vec2(0.0, 26.0));
+                            if ui.add(button).clicked() && !selected {
+                                self.config.ui_theme = choice;
+                                theme::apply(ui.ctx(), choice);
+                                self.save_config();
                             }
-                        });
+                        }
                     });
             });
         });
@@ -577,7 +637,9 @@ pub fn game_display_name(game: &str) -> String {
     match file.as_str() {
         "valorant-win64-shipping.exe" => "无畏契约",
         "league of legends.exe" => "英雄联盟",
-        "crossfire.exe" => "穿越火线",
+        "crossfire.exe" | "crossfire_x64.exe" => "穿越火线",
+        "nzmclient.exe" => "逆战：未来",
+        "cs2.exe" => "CS2",
         _ => game.rsplit(['\\', '/']).next().unwrap_or(game),
     }
     .to_string()
@@ -591,6 +653,7 @@ impl eframe::App for GameAcceleratorApp {
         self.poll_boost();
         self.poll_action();
         self.poll_processes();
+        self.poll_game_scan();
         let stats = self.stats.lock().clone();
         if let Some(test) = &mut self.smoke_test {
             match test.poll(ctx, &stats) {
@@ -638,6 +701,7 @@ impl eframe::App for GameAcceleratorApp {
 
         egui::SidePanel::left("sidebar")
             .resizable(false)
+            .show_separator_line(false)
             .exact_width(196.0)
             .frame(
                 egui::Frame::none()
@@ -649,17 +713,23 @@ impl eframe::App for GameAcceleratorApp {
                     ui.disable();
                 }
                 let p = theme::current(ui.ctx());
+                let panel_rect = ui.clip_rect();
+                ui.painter().vline(
+                    panel_rect.right() - 0.5,
+                    panel_rect.y_range(),
+                    egui::Stroke::new(1.0, p.card_border),
+                );
                 ui.horizontal(|ui| {
                     let (rect, _) =
                         ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
                     ui.painter()
-                        .rect_filled(rect, egui::Rounding::same(10.0), p.accent_bg);
+                        .rect_filled(rect, egui::Rounding::same(10.0), p.accent);
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
                         "G",
                         egui::FontId::proportional(23.0),
-                        p.accent,
+                        p.accent_fg,
                     );
                     ui.vertical(|ui| {
                         ui.label(
@@ -695,58 +765,69 @@ impl eframe::App for GameAcceleratorApp {
                             .color(p.text_dim),
                     );
                     ui.add_space(10.0);
-                    egui::Frame::none()
-                        .fill(p.card_bg)
-                        .rounding(egui::Rounding::same(10.0))
-                        .stroke(egui::Stroke::new(1.0, p.card_border))
-                        .inner_margin(egui::Margin::same(12.0))
-                        .show(ui, |ui| {
-                            ui.set_min_width(140.0);
-                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                                ui.horizontal(|ui| {
-                                    let (rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(7.0, 7.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().circle_filled(rect.center(), 3.0, p.success);
+                    let card_width = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(card_width, 58.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            egui::Frame::none()
+                                .fill(p.card_bg)
+                                .rounding(egui::Rounding::same(10.0))
+                                .stroke(egui::Stroke::new(1.0, p.divider))
+                                .inner_margin(egui::Margin::same(12.0))
+                                .show(ui, |ui| {
+                                    ui.set_min_width((card_width - 24.0).max(10.0));
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    ui.horizontal(|ui| {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(7.0, 7.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(rect.center(), 3.0, p.success);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(if self.session_active() {
+                                                    format!(
+                                                        "加速中 · {}",
+                                                        self.session_elapsed_label()
+                                                    )
+                                                } else {
+                                                    "资源监控运行中".to_string()
+                                                })
+                                                .size(11.0)
+                                                .color(p.text_secondary),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                    let detail = if self.session_active() {
+                                        self.config
+                                            .selected_game
+                                            .as_deref()
+                                            .map(|game| {
+                                                format!("目标游戏 · {}", game_display_name(game))
+                                            })
+                                            .unwrap_or_else(|| "系统优化进行中".to_string())
+                                    } else {
+                                        self.config
+                                            .selected_game
+                                            .as_deref()
+                                            .map(|game| {
+                                                format!("目标游戏 · {}", game_display_name(game))
+                                            })
+                                            .unwrap_or_else(|| "手动启动 · 按需优化".to_string())
+                                    };
                                     ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new(if self.session_active() {
-                                                format!("加速中 · {}", self.session_elapsed_label())
-                                            } else {
-                                                "资源监控运行中".to_string()
-                                            })
-                                            .size(11.0)
-                                            .color(p.text_secondary),
+                                            egui::RichText::new(detail)
+                                                .size(10.5)
+                                                .color(p.text_dim),
                                         )
                                         .truncate(),
                                     );
                                 });
-                                let detail = if self.session_active() {
-                                    self.config
-                                        .selected_game
-                                        .as_deref()
-                                        .map(|game| {
-                                            format!("目标游戏 · {}", game_display_name(game))
-                                        })
-                                        .unwrap_or_else(|| "系统优化进行中".to_string())
-                                } else {
-                                    self.config
-                                        .selected_game
-                                        .as_deref()
-                                        .map(|game| {
-                                            format!("目标游戏 · {}", game_display_name(game))
-                                        })
-                                        .unwrap_or_else(|| "手动启动 · 按需优化".to_string())
-                                };
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(detail).size(10.5).color(p.text_dim),
-                                    )
-                                    .truncate(),
-                                );
-                            });
-                        });
+                        },
+                    );
                 });
             });
 
@@ -830,13 +911,17 @@ fn navigation_row(
         egui::Color32::TRANSPARENT
     };
     ui.painter()
-        .rect_filled(rect, egui::Rounding::same(10.0), background);
-    let color = if selected { p.accent } else { p.text_secondary };
+        .rect_filled(rect, egui::Rounding::same(8.0), background);
+    let color = if selected {
+        p.accent_text
+    } else {
+        p.text_secondary
+    };
     if selected {
         ui.painter().rect_filled(
             egui::Rect::from_center_size(
                 egui::pos2(rect.left() + 2.0, rect.center().y),
-                egui::vec2(3.0, 18.0),
+                egui::vec2(3.0, 20.0),
             ),
             egui::Rounding::same(2.0),
             p.accent,
@@ -896,6 +981,12 @@ mod tests {
             boost_session_running: false,
             boost_started_at: None,
             blacklist_input: String::new(),
+            settings_blacklist_expanded: false,
+            detected_games: Vec::new(),
+            high_perf_gpu_paths: HashSet::new(),
+            game_scan_busy: false,
+            game_scan_initialized: false,
+            game_scan_generation: 0,
             boost_channel: Arc::new(Mutex::new(None)),
             action_channel: Arc::new(Mutex::new(None)),
             monitor_control: Arc::new(MonitorControl::default()),
@@ -903,6 +994,7 @@ mod tests {
             exit_ready: false,
             smoke_test: None,
             process_channel: Arc::new(Mutex::new(None)),
+            game_scan_channel: Arc::new(Mutex::new(None)),
         }
     }
 

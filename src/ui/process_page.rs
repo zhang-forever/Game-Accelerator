@@ -42,7 +42,7 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
             {
                 refresh_process_list(app);
             }
-            widgets::status_badge(ui, "关键进程已保护", p.accent);
+            widgets::status_badge(ui, "关键进程已保护", p.accent_text);
         });
     });
     ui.add_space(14.0);
@@ -52,7 +52,7 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
         refresh_process_list(app);
     }
     if app.process_refresh_busy {
-        widgets::notice(ui, "正在读取进程列表…", p.accent);
+        widgets::notice(ui, "正在读取进程列表…", p.accent_text);
         ui.add_space(12.0);
     } else if app.process_list_initialized && app.process_list.is_empty() {
         widgets::notice(ui, "暂无进程数据，请点击刷新重试。", p.text_secondary);
@@ -79,7 +79,7 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
 
 fn show_categories(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     let p = theme::current(ui.ctx());
-    let groups = process_category::group_processes(&app.process_list);
+    let groups = process_category::group_processes(&app.process_list, &app.config);
     let mut close_request: Option<(Category, Vec<String>)> = None;
 
     ui.horizontal(|ui| {
@@ -115,7 +115,7 @@ fn show_categories(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             for group in &groups {
                 let category = group.category;
-                let is_system = category == Category::System;
+                let closeable = category != Category::System && group.closeable_count > 0;
 
                 theme::card_frame(ui).show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -124,7 +124,7 @@ fn show_categories(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                         let details_width = (ui.available_width() - 176.0).max(120.0);
                         category_marker(ui, category);
                         ui.allocate_ui_with_layout(
-                            egui::vec2(details_width, 64.0),
+                            egui::vec2(details_width, 80.0),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 ui.set_max_width(details_width);
@@ -145,30 +145,45 @@ fn show_categories(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                                 );
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "{} 个进程   ·   {} MB 内存",
-                                        group.process_count, group.total_memory_mb
+                                        "{} 个进程 · {} MB 内存 · 可关闭 {} 个",
+                                        group.process_count,
+                                        group.total_memory_mb,
+                                        group.closeable_count
                                     ))
                                     .size(12.0)
                                     .color(p.text_secondary),
                                 );
+                                if !group.top_process_names.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!(
+                                                "主要程序：{}",
+                                                group.top_process_names.join(", ")
+                                            ))
+                                            .size(11.0)
+                                            .color(p.text_dim),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
                             },
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let button = theme::secondary_button(
                                 ui,
-                                if is_system {
-                                    "受保护"
-                                } else {
+                                if closeable {
                                     "查看并关闭"
+                                } else {
+                                    "均受保护"
                                 },
                             )
                             .min_size(egui::vec2(108.0, 36.0));
                             if ui
-                                .add_enabled(!is_system, button)
-                                .on_hover_text(if is_system {
-                                    "系统与安全进程会保留。"
-                                } else {
+                                .add_enabled(closeable, button)
+                                .on_hover_text(if closeable {
                                     "先查看程序名单，再确认结束。"
+                                } else {
+                                    "该分组中的程序均受保护或已在白名单中。"
                                 })
                                 .clicked()
                             {
@@ -265,11 +280,8 @@ fn show_advanced(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     let mut kill_request: Option<(u32, String)> = None;
     let mut blacklist_toggle: Option<(String, bool)> = None;
 
-    egui::Frame::none()
-        .fill(p.card_bg)
-        .rounding(egui::Rounding::same(16.0))
+    theme::card_frame(ui)
         .inner_margin(egui::Margin::same(12.0))
-        .stroke(egui::Stroke::new(1.0, p.card_border))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::ScrollArea::vertical()
@@ -369,13 +381,33 @@ fn show_advanced(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                                     table_cell(ui, widths[4], TABLE_ROW_HEIGHT, false, |ui| {
                                         ui.add_space(16.0);
                                         if process.is_protected {
-                                            widgets::status_badge(ui, "受保护", p.accent);
+                                            widgets::pill_badge(
+                                                ui,
+                                                "受保护",
+                                                p.text_secondary,
+                                                p.surface,
+                                            );
                                         } else if process.is_whitelisted {
-                                            widgets::status_badge(ui, "白名单", p.accent);
+                                            widgets::pill_badge(
+                                                ui,
+                                                "白名单",
+                                                p.accent_text,
+                                                p.accent_bg,
+                                            );
                                         } else if process.is_blacklisted {
-                                            widgets::status_badge(ui, "清理名单", p.warning);
+                                            widgets::pill_badge(
+                                                ui,
+                                                "清理名单",
+                                                p.warning,
+                                                p.warning_bg,
+                                            );
                                         } else {
-                                            widgets::status_badge(ui, "运行中", p.text_dim);
+                                            widgets::pill_badge(
+                                                ui,
+                                                "运行中",
+                                                p.text_dim,
+                                                p.surface,
+                                            );
                                         }
                                     });
                                     table_cell(ui, widths[5], TABLE_ROW_HEIGHT, true, |ui| {
@@ -385,8 +417,12 @@ fn show_advanced(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                                                 .size(12.0)
                                                 .color(p.danger),
                                         )
-                                        .fill(p.danger.linear_multiply(0.08))
-                                        .rounding(egui::Rounding::same(10.0))
+                                        .fill(p.danger_bg)
+                                        .stroke(egui::Stroke::new(
+                                            1.0,
+                                            theme::with_alpha(p.danger, 60),
+                                        ))
+                                        .rounding(egui::Rounding::same(8.0))
                                         .min_size(egui::vec2(58.0, 28.0));
                                         if ui
                                             .add_enabled(process.can_close(&app.config), button)
@@ -413,13 +449,13 @@ fn show_advanced(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                                                     if process.is_blacklisted {
                                                         p.text_secondary
                                                     } else {
-                                                        p.accent
+                                                        p.accent_text
                                                     },
                                                 ),
                                             )
                                             .fill(p.surface)
                                             .stroke(egui::Stroke::new(1.0, p.card_border))
-                                            .rounding(egui::Rounding::same(10.0))
+                                            .rounding(egui::Rounding::same(8.0))
                                             .min_size(egui::vec2(96.0, 28.0));
                                             if ui
                                                 .add(clean_button)
@@ -582,20 +618,16 @@ fn sort_processes(list: &mut [ProcessInfo], sort: ProcessSort) {
 fn view_button(ui: &egui::Ui, label: &str, selected: bool) -> egui::Button<'static> {
     let p = theme::current(ui.ctx());
     egui::Button::new(egui::RichText::new(label).size(14.0).color(if selected {
-        p.accent
+        p.accent_text
     } else {
         p.text_secondary
     }))
-    .fill(if selected { p.accent_bg } else { p.surface })
+    .fill(if selected { p.accent_bg } else { p.card_bg })
     .stroke(egui::Stroke::new(
         1.0,
-        if selected {
-            p.accent.linear_multiply(0.4)
-        } else {
-            p.card_border
-        },
+        if selected { p.accent } else { p.divider },
     ))
-    .rounding(egui::Rounding::same(10.0))
+    .rounding(egui::Rounding::same(8.0))
     .min_size(egui::vec2(104.0, 36.0))
 }
 
@@ -609,28 +641,17 @@ fn sort_button(ui: &mut egui::Ui, app: &mut GameAcceleratorApp, sort: ProcessSor
 
 fn category_marker(ui: &mut egui::Ui, category: Category) {
     let p = theme::current(ui.ctx());
-    let label = match category {
-        Category::Browser => "WEB",
-        Category::Chat => "IM",
-        Category::Office => "DOC",
-        Category::CloudSync => "SYNC",
-        Category::Updater => "UPD",
-        Category::Media => "PLAY",
-        Category::GameLauncher => "GAME",
-        Category::System => "SYS",
-        Category::Other => "APP",
-    };
-    let color = if category == Category::System {
+    let label = category.marker();
+    let system = category == Category::System;
+    let color = if system {
         p.text_secondary
     } else {
-        p.accent
+        p.accent_text
     };
+    let fill = if system { p.surface } else { p.accent_bg };
     let (rect, _) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
-    ui.painter().rect_filled(
-        rect,
-        egui::Rounding::same(14.0),
-        color.linear_multiply(0.10),
-    );
+    ui.painter()
+        .rect_filled(rect, egui::Rounding::same(10.0), fill);
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -648,7 +669,8 @@ fn category_description(category: Category) -> &'static str {
         Category::CloudSync => "文件备份与同步",
         Category::Updater => "安装与自动更新任务",
         Category::Media => "音乐与视频播放",
-        Category::GameLauncher => "游戏下载与平台客户端",
+        Category::GameLauncher => "游戏、平台客户端与反作弊服务",
+        Category::Developer => "编辑器、终端与开发工具",
         Category::System => "Windows 系统、安全与关键服务",
         Category::Other => "未分类的桌面与后台应用",
     }

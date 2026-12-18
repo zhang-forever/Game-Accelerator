@@ -11,33 +11,60 @@ pub fn section_header(ui: &mut egui::Ui, title: &str) {
     ui.add_space(8.0);
 }
 
-pub fn notice(ui: &mut egui::Ui, message: &str, color: egui::Color32) {
+pub fn tinted_notice(ui: &mut egui::Ui, message: &str, fg: egui::Color32, bg: egui::Color32) {
     egui::Frame::none()
-        .fill(color.gamma_multiply(0.10))
-        .rounding(egui::Rounding::same(10.0))
-        .inner_margin(egui::Margin::symmetric(14.0, 11.0))
-        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.3)))
+        .fill(bg)
+        .rounding(egui::Rounding::same(8.0))
+        .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+        .stroke(egui::Stroke::new(1.0, theme::with_alpha(fg, 55)))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(message.trim_start_matches(['✓', '⚠', ' ']))
                         .size(12.5)
-                        .color(color),
+                        .color(fg),
                 );
             });
         });
     ui.add_space(10.0);
 }
 
-pub fn status_badge(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+/// Opaque semantic tint paired with a foreground color from the active palette.
+fn semantic_bg(p: &theme::Palette, color: egui::Color32) -> egui::Color32 {
+    if color == p.success {
+        p.success_bg
+    } else if color == p.warning {
+        p.warning_bg
+    } else if color == p.danger {
+        p.danger_bg
+    } else if color == p.accent || color == p.accent_text {
+        p.accent_bg
+    } else {
+        p.surface
+    }
+}
+
+pub fn notice(ui: &mut egui::Ui, message: &str, color: egui::Color32) {
+    let p = theme::current(ui.ctx());
+    let bg = semantic_bg(&p, color);
+    tinted_notice(ui, message, color, bg);
+}
+
+pub fn pill_badge(ui: &mut egui::Ui, text: &str, fg: egui::Color32, bg: egui::Color32) {
     egui::Frame::none()
-        .fill(color.gamma_multiply(0.12))
+        .fill(bg)
         .rounding(egui::Rounding::same(6.0))
         .inner_margin(egui::Margin::symmetric(8.0, 4.0))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(11.0).color(color));
+            ui.label(egui::RichText::new(text).size(11.0).color(fg));
         });
+}
+
+pub fn status_badge(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+    let p = theme::current(ui.ctx());
+    let bg = semantic_bg(&p, color);
+    pill_badge(ui, text, color, bg);
 }
 
 pub fn gauge_row(ui: &mut egui::Ui, label: &str, percent: f32) {
@@ -94,7 +121,7 @@ pub fn metric_card(
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.set_min_width((width - 32.0).max(10.0));
         ui.horizontal(|ui| {
-            icons::show(ui, icon, 18.0, p.accent);
+            icons::show(ui, icon, 18.0, p.accent_text);
             ui.label(
                 egui::RichText::new(label)
                     .size(12.0)
@@ -145,20 +172,22 @@ pub fn sparkline(ui: &mut egui::Ui, samples: &VecDeque<f32>, color: egui::Color3
     painter.rect_filled(
         rect,
         egui::Rounding::same(6.0),
-        p.surface.gamma_multiply(0.55),
+        theme::with_alpha(p.surface, if p.is_dark { 180 } else { 200 }),
     );
-    for fraction in [0.5, 1.0] {
-        let y = rect.bottom() - rect.height() * fraction;
-        painter.line_segment(
-            [
-                egui::pos2(rect.left() + 2.0, y),
-                egui::pos2(rect.right() - 2.0, y),
-            ],
-            egui::Stroke::new(1.0, p.card_border.gamma_multiply(0.7)),
-        );
-    }
+    let mid_y = rect.center().y;
+    painter.line_segment(
+        [
+            egui::pos2(rect.left() + 2.0, mid_y),
+            egui::pos2(rect.right() - 2.0, mid_y),
+        ],
+        egui::Stroke::new(1.0, p.divider),
+    );
+    let area_fill = theme::with_alpha(color, if p.is_dark { 38 } else { 28 });
 
     let usable = rect.shrink2(egui::vec2(3.0, 3.0));
+    if !usable.is_positive() {
+        return;
+    }
     let scale = samples
         .iter()
         .copied()
@@ -183,12 +212,33 @@ pub fn sparkline(ui: &mut egui::Ui, samples: &VecDeque<f32>, color: egui::Color3
         .enumerate()
         .map(|(index, value)| point(index, if value.is_finite() { *value } else { 0.0 }))
         .collect();
-    if let Some(last) = points.last() {
-        painter.circle_filled(*last, 2.4, color);
-    }
-    if points.len() < 2 {
+    if points.is_empty() {
         return;
     }
+    if points.len() == 1 {
+        // A single sample renders as a full-width baseline with the endpoint
+        // dot on the right until more history arrives.
+        let y = points[0].y;
+        if y < usable.bottom() {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(usable.left(), y),
+                    egui::pos2(usable.right(), y),
+                    egui::pos2(usable.right(), usable.bottom()),
+                    egui::pos2(usable.left(), usable.bottom()),
+                ],
+                area_fill,
+                egui::Stroke::NONE,
+            ));
+        }
+        painter.line_segment(
+            [egui::pos2(usable.left(), y), egui::pos2(usable.right(), y)],
+            egui::Stroke::new(1.8, color),
+        );
+        painter.circle_filled(egui::pos2(usable.right(), y), 2.4, color);
+        return;
+    }
+    let last = points.last().copied();
     // Fill each segment separately so dips between peaks stay concave.
     for pair in points.windows(2) {
         let (a, b) = (pair[0], pair[1]);
@@ -199,28 +249,39 @@ pub fn sparkline(ui: &mut egui::Ui, samples: &VecDeque<f32>, color: egui::Color3
                 egui::pos2(b.x, usable.bottom()),
                 egui::pos2(a.x, usable.bottom()),
             ],
-            color.gamma_multiply(0.16),
+            area_fill,
             egui::Stroke::NONE,
         ));
     }
     painter.add(egui::Shape::line(points, egui::Stroke::new(1.8, color)));
+    if let Some(last) = last {
+        painter.circle_filled(last, 2.4, color);
+    }
 }
 
 pub fn toggle_switch(ui: &mut egui::Ui, on: bool) -> bool {
     let p = theme::current(ui.ctx());
     let (rect, response) = ui.allocate_exact_size(egui::vec2(40.0, 24.0), egui::Sense::click());
     let on = ui.ctx().animate_bool(response.id, on);
-    let color = if on > 0.5 { p.accent } else { p.surface_hover };
+    let off_track = if p.is_dark {
+        p.surface_hover
+    } else {
+        egui::Color32::from_rgb(0xD4, 0xD4, 0xD8)
+    };
+    let color = if on > 0.5 { p.accent } else { off_track };
     ui.painter()
         .rect_filled(rect, egui::Rounding::same(12.0), color);
     let x = egui::lerp(rect.left() + 12.0..=rect.right() - 12.0, on);
-    let knob_color = if on > 0.5 {
-        p.accent_fg
-    } else {
-        p.text_primary
-    };
-    ui.painter()
-        .circle_filled(egui::pos2(x, rect.center().y), 8.0, knob_color);
+    let knob_color = if on > 0.5 { p.accent_fg } else { p.knob_off };
+    let knob_center = egui::pos2(x, rect.center().y);
+    ui.painter().circle_filled(knob_center, 8.0, knob_color);
+    if !p.is_dark && on <= 0.5 {
+        ui.painter().circle_stroke(
+            knob_center,
+            8.0,
+            egui::Stroke::new(1.0, theme::with_alpha(egui::Color32::BLACK, 32)),
+        );
+    }
     response.clicked()
 }
 

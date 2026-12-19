@@ -4,7 +4,7 @@ A Windows 10/11 tool for managing local resources and game settings, built with 
 
 [简体中文](README.md) · [GitHub Releases](https://github.com/zhang-forever/Game-Accelerator/releases) · [MIT](LICENSE)
 
-Version 1.2.0 defaults to the Ant Design light theme, and the top bar switches live between Ant Design, shadcn, Linear, and GitHub themes. Performance Overview brings game presets, session controls, and resource cards of equal width together. Process Management offers category and process list views. The Save and Restore Defaults buttons stay at the bottom of Preferences. The default window is 1080×720, with a minimum size of 880×560 and scrollable page content.
+Version 1.2.0 defaults to the Ant Design light theme, and the top bar switches live between Ant Design, shadcn, Linear, and GitHub themes. Performance Overview brings game presets, session controls, and resource cards of equal width together, with telemetry tabs for live curves, Disk and Network, and thread load. Process Management offers three views: Categories, Process Tree, and Process List, including Disk I/O and opening a process's file location in Explorer. System Optimization includes system settings and a reversible Startup Apps manager. The Save and Restore Defaults buttons stay at the bottom of Preferences. The default window is 1080×720, with a minimum size of 880×560 and scrollable page content.
 
 ![Game Accelerator Performance Overview](docs/screenshot.png)
 
@@ -17,10 +17,10 @@ You can also use the Windows installer (MSI): run it, choose any writable direct
 To run from this repository:
 
 1. Prepare Windows x64, the Rust MSVC toolchain, Visual Studio C++ Build Tools, and the Windows SDK.
-2. Double-click `run-local.cmd` in the repository root. On the first run it builds and creates `dist\GameAccelerator`, then opens the GUI. You can also run it from PowerShell:
+2. Run `cargo run --release` from the repository root to launch the GUI. To create distribution files, run `scripts\build-local.ps1` to build the unpacked portable directory `dist\GameAccelerator` and the portable ZIP package under `dist\`, or `scripts\build-installer.ps1` for the MSI installer.
 
    ```powershell
-   .\run-local.cmd
+   cargo run --release
    ```
 
 3. Choose a game preset in “性能概览” (Performance Overview) or “偏好设置” (Preferences) and keep the default options for the first trial. Click “启动加速” (Start Boost) and keep the app running during your game.
@@ -46,9 +46,9 @@ This tool manages local resources and Windows settings. FPS and online latency e
 
 ## Features and input requirements
 
-- Performance Overview displays CPU, memory, GPU, and process information. NVIDIA GPU utilization, temperature, and VRAM readings require an available `nvidia-smi`; other GPUs may not provide these readings.
-- Process Management offers category and process list views covering an expanded set of process categories, with search, sorting, and confirmation before termination. Save application work first; the protected list does not establish that every third-party application can be closed safely.
-- System Optimization offers manual power, Game Mode, and other settings. The GUI reports unavailable features or insufficient permissions.
+- Performance Overview displays CPU, memory, GPU, and process information; its telemetry card includes Live Curves, Disk and Network, and Thread Load tabs. NVIDIA GPU utilization, temperature, and VRAM readings require an available `nvidia-smi`; other GPUs may not provide these readings.
+- Process Management offers three views: Categories, Process Tree, and Process List, covering an expanded set of process categories, showing Disk I/O, and offering Open File Location in Explorer, with search, sorting, and confirmation before termination. Save application work first; the protected list does not establish that every third-party application can be closed safely.
+- System Optimization offers manual power, Game Mode, and other settings plus a reversible Startup Apps manager. Disabling a startup entry uses the Windows StartupApproved mechanism and can be undone at any time; the GUI reports unavailable features or insufficient permissions.
 - Game process identification accepts an **EXE filename or full path**, such as `VALORANT-Win64-Shipping.exe`.
 - GPU Settings performs a read-only scan of common local game library directories (such as WeGame and Steam) to discover installed games without modifying those directories. Detected games can be set to the Windows high-performance GPU preference in one click, individually or all at once; other games still accept a full EXE path entered manually.
 - Preferences manages the background cleanup blacklist. Legacy or invalid entries (protected or on the allow list) are marked and can be removed with “清理无效项” (Clean Invalid Items) or “一键清空” (Clear All); long lists are collapsed by default and can be expanded.

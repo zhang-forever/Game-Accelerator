@@ -5,7 +5,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use sysinfo::System;
+use sysinfo::{ProcessRefreshKind, System};
 
 /// Number of samples retained for the dashboard sparklines.
 const HISTORY_LEN: usize = 60;
@@ -144,7 +144,10 @@ pub fn run_monitor(stats: Arc<Mutex<SystemStats>>, control: Arc<MonitorControl>)
                 GPU_INTERVAL,
                 false,
                 || {
-                    sys.refresh_processes(sysinfo::ProcessesToUpdate::All);
+                    sys.refresh_processes_specifics(
+                        sysinfo::ProcessesToUpdate::All,
+                        ProcessRefreshKind::new().with_disk_usage(),
+                    );
                     let now = Instant::now();
                     let mut read_bytes = 0u64;
                     let mut written_bytes = 0u64;
@@ -377,7 +380,7 @@ pub fn collect_diagnostics() -> SystemStats {
     let mut sys = System::new();
     sys.refresh_cpu_all();
     sys.refresh_memory();
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All);
+    sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, ProcessRefreshKind::new());
     std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
     sys.refresh_cpu_all();
     let mut stats = SystemStats::default();
@@ -398,6 +401,31 @@ mod tests {
         fn drop(&mut self) {
             self.0.stop();
         }
+    }
+
+    #[test]
+    fn minimal_disk_refresh_keeps_process_names() {
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::All,
+            ProcessRefreshKind::new().with_disk_usage(),
+        );
+        assert!(!sys.processes().is_empty());
+        let pid = sysinfo::Pid::from_u32(std::process::id());
+        let current = sys
+            .process(pid)
+            .expect("current process must be present in the process list");
+        assert!(!current.name().is_empty());
+        let current_name = std::env::current_exe()
+            .expect("current executable path")
+            .file_name()
+            .expect("current executable file name")
+            .to_string_lossy()
+            .to_lowercase();
+        assert_eq!(
+            current.name().to_string_lossy().to_lowercase(),
+            current_name
+        );
     }
 
     #[test]

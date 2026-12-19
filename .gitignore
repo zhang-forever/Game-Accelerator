@@ -9,6 +9,7 @@
 # Local development config (not for distribution)
 /.cargo
 /.claude
+/.orca
 CLAUDE.md
 
 # WiX installer intermediate files

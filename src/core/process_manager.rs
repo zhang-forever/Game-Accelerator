@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use sysinfo::{Pid, ProcessesToUpdate, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 /// Hard protection takes precedence over every user blacklist and UI action.
 const SYSTEM_PROCESSES: &[&str] = &[
@@ -251,7 +251,7 @@ pub fn kill_background_processes(
     whitelist: &HashSet<String>,
 ) -> ProcessCloseReport {
     let mut sys = System::new();
-    sys.refresh_processes(ProcessesToUpdate::All);
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, ProcessRefreshKind::new());
     close_matching_processes_with(
         sys.processes()
             .iter()
@@ -292,7 +292,10 @@ pub fn kill_process_by_pid(pid: u32, name: &str) -> Result<(), String> {
         return Err(format!("{name} 是受保护进程，已阻止关闭"));
     }
     let mut sys = System::new();
-    sys.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]));
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+        ProcessRefreshKind::new(),
+    );
     let process = sys
         .process(Pid::from_u32(pid))
         .ok_or_else(|| format!("进程 {name} (PID {pid}) 已不存在"))?;
@@ -360,12 +363,22 @@ unsafe fn process_image_name(
 
 pub fn get_process_list() -> Vec<ProcessInfo> {
     let mut sys = System::new();
-    sys.refresh_processes(ProcessesToUpdate::All);
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        ProcessRefreshKind::new().with_cpu().with_disk_usage(),
+    );
     let started = std::time::Instant::now();
     // Process CPU and disk counters need two samples; the UI calls this on a
     // worker.
     std::thread::sleep(std::time::Duration::from_millis(200));
-    sys.refresh_processes(ProcessesToUpdate::All);
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        ProcessRefreshKind::new()
+            .with_cpu()
+            .with_memory()
+            .with_disk_usage()
+            .with_exe(UpdateKind::OnlyIfNotSet),
+    );
     let elapsed = started.elapsed().as_secs_f32().max(0.05);
     let mut processes: Vec<ProcessInfo> = sys
         .processes()
@@ -675,6 +688,38 @@ mod tests {
         assert_eq!(
             strip_extended_path_prefix(Path::new(r"\\?\中文\app.exe")),
             PathBuf::from(r"中文\app.exe")
+        );
+    }
+
+    #[test]
+    fn process_list_includes_current_process_with_name_and_exe_path() {
+        let processes = get_process_list();
+        let current_pid = std::process::id();
+        let current = processes
+            .iter()
+            .find(|process| process.pid == current_pid)
+            .expect("current process must be present in the process list");
+        assert!(!current.name.is_empty());
+        assert!(current.exe_path.is_some());
+        assert!(processes.iter().any(|process| process.memory_mb > 0));
+    }
+
+    #[test]
+    fn sparse_refresh_populates_current_process_name() {
+        let pid = Pid::from_u32(std::process::id());
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), ProcessRefreshKind::new());
+        let process = sys.process(pid).expect("current process must be present");
+        assert!(!process.name().is_empty());
+        let current_name = std::env::current_exe()
+            .expect("current executable path")
+            .file_name()
+            .expect("current executable file name")
+            .to_string_lossy()
+            .to_lowercase();
+        assert_eq!(
+            process.name().to_string_lossy().to_lowercase(),
+            current_name
         );
     }
 

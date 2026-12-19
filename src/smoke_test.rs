@@ -1,4 +1,4 @@
-use crate::app::Page;
+use crate::app::{Page, ProcessView};
 use crate::monitor::SystemStats;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -100,6 +100,14 @@ impl SmokeTest {
 
     pub fn process_list_view(&self) -> bool {
         self.page_index == 5
+    }
+
+    pub fn process_view(&self) -> ProcessView {
+        if self.process_list_view() {
+            ProcessView::List
+        } else {
+            ProcessView::Categories
+        }
     }
 
     pub fn request_capture(&mut self, ctx: &egui::Context, stats: &SystemStats) {

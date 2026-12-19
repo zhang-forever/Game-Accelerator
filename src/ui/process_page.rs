@@ -1,28 +1,38 @@
 use super::{theme, widgets};
-use crate::app::{GameAcceleratorApp, ProcessInfo, ProcessSort};
+use crate::app::{GameAcceleratorApp, ProcessInfo, ProcessSort, ProcessView};
 use crate::core::process_category::{self, Category};
 use crate::core::process_manager::{
     is_protected_process, matches_process_name, normalize_exe_name,
 };
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 
 /// Memory threshold below which the advanced list may hide small processes.
 const SMALL_PROCESS_MB: u64 = 50;
 const PROCESS_LIST_LIMIT: usize = 200;
 const TABLE_ROW_HEIGHT: f32 = 40.0;
+const CHILD_ROW_HEIGHT: f32 = 34.0;
 const TABLE_ROW_PADDING: f32 = 8.0;
+const NAME_MIN_WIDTH: f32 = 104.0;
+const STATUS_BADGE_INSET: f32 = 8.0;
+/// The action column keeps enough width for "位置", "清理名单" and "结束"
+/// buttons on one row so they never overlap the status badge.
+const ACTIONS_MIN_WIDTH: f32 = 166.0;
+const FLAT_FIXED_COLUMNS: [f32; 6] = [50.0, 48.0, 56.0, 74.0, 74.0, 172.0];
 
 pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     app.sync_process_list_flags();
     let p = theme::current(ui.ctx());
     ui.horizontal(|ui| {
-        let overview = view_button(ui, "分类概览", !app.process_advanced);
-        if ui.add(overview).clicked() {
-            app.process_advanced = false;
-        }
-        let list = view_button(ui, "进程列表", app.process_advanced);
-        if ui.add(list).clicked() {
-            app.process_advanced = true;
+        for (view, label) in [
+            (ProcessView::Categories, "分类概览"),
+            (ProcessView::Tree, "进程树"),
+            (ProcessView::List, "进程列表"),
+        ] {
+            let selected = app.process_view == view;
+            if ui.add(view_button(ui, label, selected)).clicked() && !selected {
+                app.process_view = view;
+            }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
@@ -69,10 +79,10 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
         ui.add_space(12.0);
     }
 
-    if app.process_advanced {
-        show_advanced(app, ui);
-    } else {
-        show_categories(app, ui);
+    match app.process_view {
+        ProcessView::Categories => show_categories(app, ui),
+        ProcessView::Tree => show_tree(app, ui),
+        ProcessView::List => show_advanced(app, ui),
     }
     show_close_confirmation(app, ui);
 }
@@ -212,6 +222,668 @@ fn show_categories(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     }
 }
 
+/// Processes grouped by executable basename for the tree view.
+#[derive(Clone, Debug)]
+struct ProcessGroup {
+    key: String,
+    display_name: String,
+    count: usize,
+    total_cpu: f32,
+    total_memory_mb: u64,
+    total_disk_kib_s: f32,
+    exe_path: Option<PathBuf>,
+    has_protected: bool,
+    is_whitelisted: bool,
+    is_blacklisted: bool,
+    closeable_count: usize,
+    processes: Vec<ProcessInfo>,
+}
+
+fn build_process_groups(
+    processes: &[ProcessInfo],
+    config: &crate::config::AppConfig,
+    sort: ProcessSort,
+) -> Vec<ProcessGroup> {
+    let mut map: BTreeMap<String, ProcessGroup> = BTreeMap::new();
+    for process in processes {
+        let key = normalize_exe_name(&process.name);
+        let group = map.entry(key.clone()).or_insert_with(|| ProcessGroup {
+            key,
+            display_name: process.name.clone(),
+            count: 0,
+            total_cpu: 0.0,
+            total_memory_mb: 0,
+            total_disk_kib_s: 0.0,
+            exe_path: None,
+            has_protected: false,
+            is_whitelisted: false,
+            is_blacklisted: false,
+            closeable_count: 0,
+            processes: Vec::new(),
+        });
+        group.count += 1;
+        group.total_cpu += process.cpu_usage;
+        group.total_memory_mb = group.total_memory_mb.saturating_add(process.memory_mb);
+        group.total_disk_kib_s += process.disk_read_kib_s + process.disk_write_kib_s;
+        if group.exe_path.is_none() {
+            group.exe_path = process.exe_path.clone();
+        }
+        group.has_protected |= process.is_protected;
+        group.is_whitelisted |= process.is_whitelisted;
+        group.is_blacklisted |= process.is_blacklisted;
+        if process.can_close(config) {
+            group.closeable_count += 1;
+        }
+        group.processes.push(process.clone());
+    }
+    let mut groups: Vec<ProcessGroup> = map.into_values().collect();
+    for group in &mut groups {
+        group.processes.sort_by(|a, b| {
+            b.memory_mb
+                .cmp(&a.memory_mb)
+                .then_with(|| a.pid.cmp(&b.pid))
+        });
+    }
+    sort_process_groups(&mut groups, sort);
+    groups
+}
+
+/// Finite metric helper so `f32::total_cmp` never sees NaN or infinities.
+fn finite_metric(value: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
+}
+
+fn sort_process_groups(groups: &mut [ProcessGroup], sort: ProcessSort) {
+    match sort {
+        ProcessSort::MemoryDesc => groups.sort_by(|a, b| {
+            b.total_memory_mb
+                .cmp(&a.total_memory_mb)
+                .then_with(|| a.key.cmp(&b.key))
+        }),
+        ProcessSort::CpuDesc => groups.sort_by(|a, b| {
+            finite_metric(b.total_cpu)
+                .total_cmp(&finite_metric(a.total_cpu))
+                .then_with(|| a.key.cmp(&b.key))
+        }),
+        ProcessSort::DiskDesc => groups.sort_by(|a, b| {
+            finite_metric(b.total_disk_kib_s)
+                .total_cmp(&finite_metric(a.total_disk_kib_s))
+                .then_with(|| a.key.cmp(&b.key))
+        }),
+        ProcessSort::NameAsc => groups.sort_by(|a, b| {
+            a.display_name
+                .to_lowercase()
+                .cmp(&b.display_name.to_lowercase())
+                .then_with(|| a.key.cmp(&b.key))
+        }),
+    }
+}
+
+fn tree_group_matches(group: &ProcessGroup, filter: &str, hide_small: bool) -> bool {
+    let matches_filter = filter.is_empty() || group.display_name.to_lowercase().contains(filter);
+    let matches_size = !hide_small || group.total_memory_mb >= SMALL_PROCESS_MB;
+    matches_filter && matches_size
+}
+
+/// Compact disk throughput label shared by the tree rows and flat list.
+pub fn format_rate_kib(kib_per_s: f32) -> String {
+    let value = if kib_per_s.is_finite() {
+        kib_per_s.max(0.0)
+    } else {
+        0.0
+    };
+    if value >= 1024.0 {
+        format!("{:.1} MB/s", value / 1024.0)
+    } else if value >= 100.0 {
+        format!("{value:.0} KB/s")
+    } else {
+        format!("{value:.1} KB/s")
+    }
+}
+
+/// Renders the search and sort controls. Returns the newly selected sort when
+/// the user changed it during this frame.
+fn show_table_controls(
+    app: &mut GameAcceleratorApp,
+    ui: &mut egui::Ui,
+    summary: &str,
+    search_hint: &str,
+) -> Option<ProcessSort> {
+    let p = theme::current(ui.ctx());
+    let requested = theme::card_frame(ui)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let search_width = (ui.available_width() - 174.0).max(160.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.process_filter)
+                        .font(egui::FontId::proportional(14.0))
+                        .hint_text(search_hint)
+                        .desired_width(search_width),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(summary).size(12.0).color(p.text_dim));
+                });
+            });
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("排序")
+                        .size(12.0)
+                        .color(p.text_secondary),
+                );
+                let mut requested: Option<ProcessSort> = None;
+                for (sort, label) in [
+                    (ProcessSort::MemoryDesc, "内存 ↓"),
+                    (ProcessSort::CpuDesc, "CPU ↓"),
+                    (ProcessSort::DiskDesc, "磁盘 ↓"),
+                    (ProcessSort::NameAsc, "名称 A-Z"),
+                ] {
+                    if sort_button(ui, app, sort, label) {
+                        requested = Some(sort);
+                    }
+                }
+                ui.add_space(8.0);
+                ui.checkbox(
+                    &mut app.process_hide_small,
+                    egui::RichText::new(format!("隐藏小进程（< {} MB）", SMALL_PROCESS_MB))
+                        .size(12.0)
+                        .color(p.text_secondary),
+                )
+                .on_hover_text("仅隐藏列表中内存占用不足 50 MB 的进程，不会关闭它们。");
+                requested
+            })
+            .inner
+        })
+        .inner;
+    ui.add_space(14.0);
+    requested
+}
+
+fn process_status_badge(ui: &mut egui::Ui, protected: bool, whitelisted: bool, blacklisted: bool) {
+    let p = theme::current(ui.ctx());
+    if protected {
+        widgets::pill_badge(ui, "受保护", p.text_secondary, p.surface);
+    } else if whitelisted {
+        widgets::pill_badge(ui, "白名单", p.accent_text, p.accent_bg);
+    } else if blacklisted {
+        widgets::pill_badge(ui, "清理名单", p.warning, p.warning_bg);
+    } else {
+        widgets::pill_badge(ui, "运行中", p.text_dim, p.surface);
+    }
+}
+
+fn compact_actions(ui: &mut egui::Ui) {
+    ui.spacing_mut().item_spacing.x = 3.0;
+    ui.spacing_mut().button_padding = egui::vec2(7.0, 4.0);
+}
+
+fn end_button(ui: &egui::Ui) -> egui::Button<'static> {
+    let p = theme::current(ui.ctx());
+    egui::Button::new(egui::RichText::new("结束").size(12.0).color(p.danger))
+        .fill(p.danger_bg)
+        .stroke(egui::Stroke::new(1.0, theme::with_alpha(p.danger, 60)))
+        .rounding(egui::Rounding::same(8.0))
+        .min_size(egui::vec2(44.0, 28.0))
+}
+
+fn clean_list_button(ui: &egui::Ui, blacklisted: bool) -> egui::Button<'static> {
+    let p = theme::current(ui.ctx());
+    let label = if blacklisted {
+        "移出清理"
+    } else {
+        "+ 清理名单"
+    };
+    egui::Button::new(egui::RichText::new(label).size(11.0).color(if blacklisted {
+        p.text_secondary
+    } else {
+        p.accent_text
+    }))
+    .fill(p.surface)
+    .stroke(egui::Stroke::new(1.0, p.card_border))
+    .rounding(egui::Rounding::same(8.0))
+    .min_size(egui::vec2(72.0, 28.0))
+}
+
+fn location_button(ui: &egui::Ui) -> egui::Button<'static> {
+    let p = theme::current(ui.ctx());
+    egui::Button::new(egui::RichText::new("位置").size(11.5).color(p.accent_text))
+        .fill(p.surface)
+        .stroke(egui::Stroke::new(1.0, p.card_border))
+        .rounding(egui::Rounding::same(8.0))
+        .min_size(egui::vec2(40.0, 28.0))
+}
+
+fn show_tree(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
+    let p = theme::current(ui.ctx());
+    let mut groups = build_process_groups(&app.process_list, &app.config, app.process_sort);
+    let (matching_count, total_groups) = {
+        let filter = app.process_filter.to_lowercase();
+        let matching = groups
+            .iter()
+            .filter(|group| tree_group_matches(group, &filter, app.process_hide_small))
+            .count();
+        (matching, groups.len())
+    };
+    if let Some(sort) = show_table_controls(
+        app,
+        ui,
+        &format!("{} / {} 个应用", matching_count, total_groups),
+        "搜索应用名称…",
+    ) {
+        sort_process_groups(&mut groups, sort);
+    }
+
+    let filter = app.process_filter.to_lowercase();
+    let visible: Vec<ProcessGroup> = groups
+        .into_iter()
+        .filter(|group| tree_group_matches(group, &filter, app.process_hide_small))
+        .collect();
+    let mut kill_request: Option<Vec<ProcessInfo>> = None;
+    let mut blacklist_toggle: Option<(String, bool)> = None;
+    let mut location_request: Option<PathBuf> = None;
+    let mut group_toggle: Option<String> = None;
+
+    theme::card_frame(ui)
+        .inner_margin(egui::Margin::same(12.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical()
+                .id_salt("process_tree_table")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let row_width = ui.available_width();
+                    let widths = tree_table_widths(row_width - TABLE_ROW_PADDING * 2.0);
+                    egui::Frame::none()
+                        .inner_margin(egui::Margin::symmetric(TABLE_ROW_PADDING, 4.0))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.horizontal(|ui| {
+                                header_cell(ui, "应用名称", widths[0], false);
+                                header_cell(ui, "CPU %", widths[1], true);
+                                header_cell(ui, "内存 MB", widths[2], true);
+                                header_cell(ui, "磁盘", widths[3], true);
+                                header_cell(ui, "状态", widths[4], false);
+                                header_cell(ui, "操作", widths[5], true);
+                            });
+                        });
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    if visible.is_empty() {
+                        ui.add_space(20.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new("没有匹配的应用")
+                                    .size(14.0)
+                                    .color(p.text_primary),
+                            );
+                            ui.label(
+                                egui::RichText::new("尝试其他名称，或关闭“隐藏小进程”。")
+                                    .size(12.0)
+                                    .color(p.text_dim),
+                            );
+                        });
+                        ui.add_space(20.0);
+                    }
+
+                    for group in &visible {
+                        let expanded = group.count > 1
+                            && app.process_expanded_groups.contains(&group.key);
+                        let row_rect = egui::Rect::from_min_size(
+                            ui.next_widget_position(),
+                            egui::vec2(row_width, TABLE_ROW_HEIGHT + 8.0),
+                        );
+                        let hovered = ui
+                            .input(|input| input.pointer.hover_pos())
+                            .is_some_and(|position| row_rect.contains(position));
+                        egui::Frame::none()
+                            .fill(if hovered {
+                                p.surface_hover
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .rounding(egui::Rounding::same(10.0))
+                            .inner_margin(egui::Margin::symmetric(TABLE_ROW_PADDING, 4.0))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.horizontal(|ui| {
+                                    table_cell(ui, widths[0], TABLE_ROW_HEIGHT, false, |ui| {
+                                        tree_group_name_cell(ui, group, expanded, &mut group_toggle);
+                                    });
+                                    table_cell(ui, widths[1], TABLE_ROW_HEIGHT, true, |ui| {
+                                        number_label(
+                                            ui,
+                                            &format!("{:.1}", group.total_cpu),
+                                            if group.total_cpu > 30.0 {
+                                                p.warning
+                                            } else {
+                                                p.text_secondary
+                                            },
+                                        );
+                                    });
+                                    table_cell(ui, widths[2], TABLE_ROW_HEIGHT, true, |ui| {
+                                        number_label(
+                                            ui,
+                                            &group.total_memory_mb.to_string(),
+                                            if group.total_memory_mb > 500 {
+                                                p.warning
+                                            } else {
+                                                p.text_secondary
+                                            },
+                                        );
+                                    });
+                                    table_cell(ui, widths[3], TABLE_ROW_HEIGHT, true, |ui| {
+                                        number_label(
+                                            ui,
+                                            &format_rate_kib(group.total_disk_kib_s),
+                                            p.text_secondary,
+                                        );
+                                    });
+                                    table_cell(ui, widths[4], TABLE_ROW_HEIGHT, false, |ui| {
+                                        ui.add_space(STATUS_BADGE_INSET);
+                                        process_status_badge(
+                                            ui,
+                                            group.has_protected,
+                                            group.is_whitelisted,
+                                            group.is_blacklisted,
+                                        );
+                                    });
+                                    table_cell(ui, widths[5], TABLE_ROW_HEIGHT, true, |ui| {
+                                        compact_actions(ui);
+                                        let can_close = group.closeable_count > 0;
+                                        if ui
+                                            .add_enabled(can_close, end_button(ui))
+                                            .on_hover_text(if group.count > 1 {
+                                                "查看确认窗口后结束该应用的全部可关闭进程。"
+                                            } else {
+                                                "查看确认窗口后结束此进程。"
+                                            })
+                                            .on_disabled_hover_text(
+                                                "该应用没有可关闭的进程或全部受保护。",
+                                            )
+                                            .clicked()
+                                        {
+                                            kill_request = Some(
+                                                group
+                                                    .processes
+                                                    .iter()
+                                                    .filter(|process| process.can_close(&app.config))
+                                                    .cloned()
+                                                    .collect(),
+                                            );
+                                        }
+                                        if !group.has_protected
+                                            && !group.is_whitelisted
+                                            && !is_protected_process(&group.display_name)
+                                            && ui
+                                                .add(clean_list_button(ui, group.is_blacklisted))
+                                                .on_hover_text(if group.is_blacklisted {
+                                                    "从清理名单移除，下次加速不再关闭此进程。"
+                                                } else {
+                                                    "加入清理名单，开启「关闭后台进程」后加速时关闭。"
+                                                })
+                                                .clicked()
+                                        {
+                                            blacklist_toggle = Some((
+                                                group.display_name.clone(),
+                                                !group.is_blacklisted,
+                                            ));
+                                        }
+                                        let has_location = group.exe_path.is_some();
+                                        if ui
+                                            .add_enabled(has_location, location_button(ui))
+                                            .on_hover_text("在资源管理器中显示程序位置")
+                                            .on_disabled_hover_text("未能读取该程序的完整路径")
+                                            .clicked()
+                                        {
+                                            if let Some(path) = &group.exe_path {
+                                                location_request = Some(path.clone());
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(2.0);
+
+                        if expanded {
+                            for child in &group.processes {
+                                let child_rect = egui::Rect::from_min_size(
+                                    ui.next_widget_position(),
+                                    egui::vec2(row_width, CHILD_ROW_HEIGHT + 4.0),
+                                );
+                                let child_hovered = ui
+                                    .input(|input| input.pointer.hover_pos())
+                                    .is_some_and(|position| child_rect.contains(position));
+                                egui::Frame::none()
+                                    .fill(if child_hovered {
+                                        p.surface_hover
+                                    } else {
+                                        egui::Color32::TRANSPARENT
+                                    })
+                                    .rounding(egui::Rounding::same(8.0))
+                                    .inner_margin(egui::Margin::symmetric(TABLE_ROW_PADDING, 2.0))
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        ui.horizontal(|ui| {
+                                            table_cell(
+                                                ui,
+                                                widths[0],
+                                                CHILD_ROW_HEIGHT,
+                                                false,
+                                                |ui| {
+                                                    ui.add_space(22.0);
+                                                    let label = ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(format!(
+                                                                "└ PID {}",
+                                                                child.pid
+                                                            ))
+                                                            .size(12.0)
+                                                            .monospace()
+                                                            .color(p.text_dim),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    if let Some(parent) = child.parent_pid {
+                                                        label.on_hover_text(format!(
+                                                            "父进程 PID: {}",
+                                                            parent
+                                                        ));
+                                                    }
+                                                },
+                                            );
+                                            table_cell(
+                                                ui,
+                                                widths[1],
+                                                CHILD_ROW_HEIGHT,
+                                                true,
+                                                |ui| {
+                                                    number_label(
+                                                        ui,
+                                                        &format!("{:.1}", child.cpu_usage),
+                                                        if child.cpu_usage > 30.0 {
+                                                            p.warning
+                                                        } else {
+                                                            p.text_secondary
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                            table_cell(
+                                                ui,
+                                                widths[2],
+                                                CHILD_ROW_HEIGHT,
+                                                true,
+                                                |ui| {
+                                                    number_label(
+                                                        ui,
+                                                        &child.memory_mb.to_string(),
+                                                        if child.memory_mb > 500 {
+                                                            p.warning
+                                                        } else {
+                                                            p.text_secondary
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                            table_cell(
+                                                ui,
+                                                widths[3],
+                                                CHILD_ROW_HEIGHT,
+                                                true,
+                                                |ui| {
+                                                    number_label(
+                                                        ui,
+                                                        &format_rate_kib(
+                                                            child.disk_read_kib_s
+                                                                + child.disk_write_kib_s,
+                                                        ),
+                                                        p.text_secondary,
+                                                    );
+                                                },
+                                            );
+                                            table_cell(
+                                                ui,
+                                                widths[4],
+                                                CHILD_ROW_HEIGHT,
+                                                false,
+                                                |_ui| {},
+                                            );
+                                            table_cell(
+                                                ui,
+                                                widths[5],
+                                                CHILD_ROW_HEIGHT,
+                                                true,
+                                                |ui| {
+                                                    compact_actions(ui);
+                                                    let can_close =
+                                                        child.can_close(&app.config);
+                                                    if ui
+                                                        .add_enabled(can_close, end_button(ui))
+                                                        .on_hover_text(
+                                                            "查看确认窗口后结束此进程。",
+                                                        )
+                                                        .on_disabled_hover_text(
+                                                            "受保护和白名单进程不会被关闭。",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        kill_request = Some(vec![child.clone()]);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                ui.add_space(2.0);
+                            }
+                        }
+                    }
+                });
+        });
+
+    if let Some(key) = group_toggle {
+        if !app.process_expanded_groups.remove(&key) {
+            app.process_expanded_groups.insert(key);
+        }
+    }
+    if let Some(path) = location_request {
+        app.open_process_location(&path);
+    }
+    if let Some((name, add)) = blacklist_toggle {
+        apply_blacklist_toggle(app, &name, add);
+    }
+    if let Some(processes) = kill_request {
+        app.process_close_request = Some(processes);
+    }
+}
+
+fn tree_group_name_cell(
+    ui: &mut egui::Ui,
+    group: &ProcessGroup,
+    expanded: bool,
+    group_toggle: &mut Option<String>,
+) {
+    let p = theme::current(ui.ctx());
+    ui.spacing_mut().item_spacing.x = 4.0;
+    ui.spacing_mut().button_padding = egui::vec2(4.0, 2.0);
+    if group.count > 1 {
+        let toggle = egui::Button::new(
+            egui::RichText::new(if expanded { "▼" } else { "▶" })
+                .size(10.0)
+                .color(p.text_secondary),
+        )
+        .fill(egui::Color32::TRANSPARENT)
+        .stroke(egui::Stroke::NONE)
+        .rounding(egui::Rounding::same(8.0))
+        .min_size(egui::vec2(18.0, 24.0));
+        if ui
+            .add(toggle)
+            .on_hover_text(if expanded {
+                "收起子进程"
+            } else {
+                "展开子进程"
+            })
+            .clicked()
+        {
+            *group_toggle = Some(group.key.clone());
+        }
+    } else {
+        ui.add_space(18.0);
+    }
+    let badge_width = if group.count > 1 { 44.0 } else { 0.0 };
+    let name_width = (ui.available_width() - badge_width).max(24.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(name_width, 22.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_max_width(name_width);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&group.display_name)
+                        .size(14.0)
+                        .color(p.text_primary),
+                )
+                .truncate(),
+            )
+            .on_hover_text(&group.display_name);
+        },
+    );
+    if group.count > 1 {
+        widgets::pill_badge(
+            ui,
+            &format!("({})", group.count),
+            p.text_secondary,
+            p.surface,
+        );
+    }
+}
+
+fn apply_blacklist_toggle(app: &mut GameAcceleratorApp, name: &str, add: bool) {
+    let name = normalize_exe_name(name);
+    if name.is_empty() {
+        return;
+    }
+    if add {
+        if !is_protected_process(&name)
+            && !matches_process_name(&name, &app.config.whitelist)
+            && !matches_process_name(&name, &app.config.blacklist)
+        {
+            app.config.blacklist.insert(name);
+        }
+    } else {
+        app.config
+            .blacklist
+            .retain(|entry| normalize_exe_name(entry) != name);
+    }
+    app.sync_process_list_flags();
+    app.save_config();
+}
+
 fn show_advanced(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     let p = theme::current(ui.ctx());
     let filter = app.process_filter.to_lowercase();
@@ -222,49 +894,16 @@ fn show_advanced(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
         .filter(|process| !app.process_hide_small || process.memory_mb >= SMALL_PROCESS_MB)
         .count();
 
-    theme::card_frame(ui).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            let search_width = (ui.available_width() - 174.0).max(160.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut app.process_filter)
-                    .font(egui::FontId::proportional(14.0))
-                    .hint_text("搜索进程名称…")
-                    .desired_width(search_width),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} / {} 个进程",
-                        matching_count.min(PROCESS_LIST_LIMIT),
-                        app.process_list.len()
-                    ))
-                    .size(12.0)
-                    .color(p.text_dim),
-                );
-            });
-        });
-        ui.add_space(12.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new("排序")
-                    .size(12.0)
-                    .color(p.text_secondary),
-            );
-            sort_button(ui, app, ProcessSort::MemoryDesc, "内存 ↓");
-            sort_button(ui, app, ProcessSort::CpuDesc, "CPU ↓");
-            sort_button(ui, app, ProcessSort::NameAsc, "名称 A-Z");
-            ui.add_space(8.0);
-            ui.checkbox(
-                &mut app.process_hide_small,
-                egui::RichText::new(format!("隐藏小进程（< {} MB）", SMALL_PROCESS_MB))
-                    .size(12.0)
-                    .color(p.text_secondary),
-            )
-            .on_hover_text("仅隐藏列表中内存占用不足 50 MB 的进程，不会关闭它们。");
-        });
-    });
-    ui.add_space(14.0);
+    let _ = show_table_controls(
+        app,
+        ui,
+        &format!(
+            "{} / {} 个进程",
+            matching_count.min(PROCESS_LIST_LIMIT),
+            app.process_list.len()
+        ),
+        "搜索进程名称…",
+    );
 
     // Sorting and display limits retain the existing list behavior.
     let filter = app.process_filter.to_lowercase();
@@ -279,6 +918,7 @@ fn show_advanced(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
         .collect();
     let mut kill_request: Option<(u32, String)> = None;
     let mut blacklist_toggle: Option<(String, bool)> = None;
+    let mut location_request: Option<PathBuf> = None;
 
     theme::card_frame(ui)
         .inner_margin(egui::Margin::same(12.0))
@@ -299,8 +939,9 @@ fn show_advanced(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                                 header_cell(ui, "PID", widths[1], true);
                                 header_cell(ui, "CPU %", widths[2], true);
                                 header_cell(ui, "内存 MB", widths[3], true);
-                                header_cell(ui, "状态", widths[4], false);
-                                header_cell(ui, "操作", widths[5], true);
+                                header_cell(ui, "磁盘", widths[4], true);
+                                header_cell(ui, "状态", widths[5], false);
+                                header_cell(ui, "操作", widths[6], true);
                             });
                         });
                     ui.separator();
@@ -378,59 +1019,34 @@ fn show_advanced(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                                             },
                                         );
                                     });
-                                    table_cell(ui, widths[4], TABLE_ROW_HEIGHT, false, |ui| {
-                                        ui.add_space(16.0);
-                                        if process.is_protected {
-                                            widgets::pill_badge(
-                                                ui,
-                                                "受保护",
-                                                p.text_secondary,
-                                                p.surface,
-                                            );
-                                        } else if process.is_whitelisted {
-                                            widgets::pill_badge(
-                                                ui,
-                                                "白名单",
-                                                p.accent_text,
-                                                p.accent_bg,
-                                            );
-                                        } else if process.is_blacklisted {
-                                            widgets::pill_badge(
-                                                ui,
-                                                "清理名单",
-                                                p.warning,
-                                                p.warning_bg,
-                                            );
-                                        } else {
-                                            widgets::pill_badge(
-                                                ui,
-                                                "运行中",
-                                                p.text_dim,
-                                                p.surface,
-                                            );
-                                        }
+                                    table_cell(ui, widths[4], TABLE_ROW_HEIGHT, true, |ui| {
+                                        number_label(
+                                            ui,
+                                            &format_rate_kib(
+                                                process.disk_read_kib_s
+                                                    + process.disk_write_kib_s,
+                                            ),
+                                            p.text_secondary,
+                                        );
                                     });
-                                    table_cell(ui, widths[5], TABLE_ROW_HEIGHT, true, |ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        let button = egui::Button::new(
-                                            egui::RichText::new("结束")
-                                                .size(12.0)
-                                                .color(p.danger),
-                                        )
-                                        .fill(p.danger_bg)
-                                        .stroke(egui::Stroke::new(
-                                            1.0,
-                                            theme::with_alpha(p.danger, 60),
-                                        ))
-                                        .rounding(egui::Rounding::same(8.0))
-                                        .min_size(egui::vec2(58.0, 28.0));
+                                    table_cell(ui, widths[5], TABLE_ROW_HEIGHT, false, |ui| {
+                                        ui.add_space(STATUS_BADGE_INSET);
+                                        process_status_badge(
+                                            ui,
+                                            process.is_protected,
+                                            process.is_whitelisted,
+                                            process.is_blacklisted,
+                                        );
+                                    });
+                                    table_cell(ui, widths[6], TABLE_ROW_HEIGHT, true, |ui| {
+                                        compact_actions(ui);
+                                        let can_close = process.can_close(&app.config);
                                         if ui
-                                            .add_enabled(process.can_close(&app.config), button)
-                                            .on_hover_text(if !process.can_close(&app.config) {
-                                                "受保护和白名单进程不会被关闭。"
-                                            } else {
-                                                "查看确认窗口后结束此进程。"
-                                            })
+                                            .add_enabled(can_close, end_button(ui))
+                                            .on_hover_text("查看确认窗口后结束此进程。")
+                                            .on_disabled_hover_text(
+                                                "受保护和白名单进程不会被关闭。",
+                                            )
                                             .clicked()
                                         {
                                             kill_request =
@@ -438,38 +1054,29 @@ fn show_advanced(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                                         }
                                         if !is_protected_process(&process.name)
                                             && !process.is_whitelisted
-                                        {
-                                            let label = if process.is_blacklisted {
-                                                "移出清理"
-                                            } else {
-                                                "+ 清理名单"
-                                            };
-                                            let clean_button = egui::Button::new(
-                                                egui::RichText::new(label).size(11.0).color(
-                                                    if process.is_blacklisted {
-                                                        p.text_secondary
-                                                    } else {
-                                                        p.accent_text
-                                                    },
-                                                ),
-                                            )
-                                            .fill(p.surface)
-                                            .stroke(egui::Stroke::new(1.0, p.card_border))
-                                            .rounding(egui::Rounding::same(8.0))
-                                            .min_size(egui::vec2(96.0, 28.0));
-                                            if ui
-                                                .add(clean_button)
+                                            && ui
+                                                .add(clean_list_button(ui, process.is_blacklisted))
                                                 .on_hover_text(if process.is_blacklisted {
                                                     "从清理名单移除，下次加速不再关闭此进程。"
                                                 } else {
                                                     "加入清理名单，开启「关闭后台进程」后加速时关闭。"
                                                 })
                                                 .clicked()
-                                            {
-                                                blacklist_toggle = Some((
-                                                    process.name.clone(),
-                                                    !process.is_blacklisted,
-                                                ));
+                                        {
+                                            blacklist_toggle = Some((
+                                                process.name.clone(),
+                                                !process.is_blacklisted,
+                                            ));
+                                        }
+                                        let has_location = process.exe_path.is_some();
+                                        if ui
+                                            .add_enabled(has_location, location_button(ui))
+                                            .on_hover_text("在资源管理器中显示程序位置")
+                                            .on_disabled_hover_text("未能读取该程序的完整路径")
+                                            .clicked()
+                                        {
+                                            if let Some(path) = &process.exe_path {
+                                                location_request = Some(path.clone());
                                             }
                                         }
                                     });
@@ -491,24 +1098,11 @@ fn show_advanced(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                 });
         });
 
+    if let Some(path) = location_request {
+        app.open_process_location(&path);
+    }
     if let Some((name, add)) = blacklist_toggle {
-        let name = normalize_exe_name(&name);
-        if !name.is_empty() {
-            if add {
-                if !is_protected_process(&name)
-                    && !matches_process_name(&name, &app.config.whitelist)
-                    && !matches_process_name(&name, &app.config.blacklist)
-                {
-                    app.config.blacklist.insert(name);
-                }
-            } else {
-                app.config
-                    .blacklist
-                    .retain(|entry| normalize_exe_name(entry) != name);
-            }
-            app.sync_process_list_flags();
-            app.save_config();
-        }
+        apply_blacklist_toggle(app, &name, add);
     }
     if let Some((pid, _name)) = kill_request {
         app.process_close_request = Some(
@@ -606,10 +1200,13 @@ fn show_close_confirmation(app: &mut GameAcceleratorApp, ui: &egui::Ui) {
 fn sort_processes(list: &mut [ProcessInfo], sort: ProcessSort) {
     match sort {
         ProcessSort::MemoryDesc => list.sort_by_key(|process| std::cmp::Reverse(process.memory_mb)),
-        ProcessSort::CpuDesc => list.sort_by(|a, b| {
-            b.cpu_usage
-                .partial_cmp(&a.cpu_usage)
-                .unwrap_or(std::cmp::Ordering::Equal)
+        ProcessSort::CpuDesc => {
+            list.sort_by(|a, b| finite_metric(b.cpu_usage).total_cmp(&finite_metric(a.cpu_usage)))
+        }
+        ProcessSort::DiskDesc => list.sort_by(|a, b| {
+            let a_disk = finite_metric(a.disk_read_kib_s) + finite_metric(a.disk_write_kib_s);
+            let b_disk = finite_metric(b.disk_read_kib_s) + finite_metric(b.disk_write_kib_s);
+            b_disk.total_cmp(&a_disk)
         }),
         ProcessSort::NameAsc => list.sort_by_key(|process| process.name.to_lowercase()),
     }
@@ -631,11 +1228,19 @@ fn view_button(ui: &egui::Ui, label: &str, selected: bool) -> egui::Button<'stat
     .min_size(egui::vec2(104.0, 36.0))
 }
 
-fn sort_button(ui: &mut egui::Ui, app: &mut GameAcceleratorApp, sort: ProcessSort, label: &str) {
+fn sort_button(
+    ui: &mut egui::Ui,
+    app: &mut GameAcceleratorApp,
+    sort: ProcessSort,
+    label: &str,
+) -> bool {
     let selected = app.process_sort == sort;
     let button = view_button(ui, label, selected).min_size(egui::vec2(76.0, 30.0));
-    if ui.add(button).clicked() {
+    if ui.add(button).clicked() && !selected {
         app.process_sort = sort;
+        true
+    } else {
+        false
     }
 }
 
@@ -677,18 +1282,48 @@ fn category_description(category: Category) -> &'static str {
 }
 
 /// Stable column widths keep changing numeric values from shifting the table.
-fn table_widths(total_width: f32) -> [f32; 6] {
+fn table_widths(total_width: f32) -> [f32; 7] {
     let total_width = total_width.max(0.0);
-    let fixed_width = 476.0;
-    let name_width = (total_width - fixed_width).max(120.0).min(total_width);
-    let scale = ((total_width - name_width) / fixed_width).clamp(0.0, 1.0);
+    let columns = FLAT_FIXED_COLUMNS;
+    let column_total: f32 = columns.iter().sum();
+    let other_total: f32 = columns[..5].iter().sum();
+    let name_width = (total_width - column_total)
+        .max(NAME_MIN_WIDTH)
+        .min(total_width);
+    let remaining = (total_width - name_width).max(0.0);
+    let (scale, actions) = if remaining >= column_total {
+        (1.0, columns[5])
+    } else {
+        let actions = (remaining - other_total).clamp(ACTIONS_MIN_WIDTH.min(remaining), columns[5]);
+        let scale = ((remaining - actions) / other_total).clamp(0.0, 1.0);
+        (scale, actions)
+    };
     [
         name_width,
-        56.0 * scale,
-        66.0 * scale,
-        84.0 * scale,
-        92.0 * scale,
-        178.0 * scale,
+        columns[0] * scale,
+        columns[1] * scale,
+        columns[2] * scale,
+        columns[3] * scale,
+        columns[4] * scale,
+        actions,
+    ]
+}
+
+fn tree_table_widths(total_width: f32) -> [f32; 6] {
+    let total_width = total_width.max(0.0);
+    let columns = [50.0, 60.0, 78.0, 80.0, 176.0];
+    let column_total: f32 = columns.iter().sum();
+    let name_width = (total_width - column_total)
+        .max(NAME_MIN_WIDTH)
+        .min(total_width);
+    let scale = ((total_width - name_width) / column_total).clamp(0.0, 1.0);
+    [
+        name_width,
+        columns[0] * scale,
+        columns[1] * scale,
+        columns[2] * scale,
+        columns[3] * scale,
+        columns[4] * scale,
     ]
 }
 
@@ -696,7 +1331,7 @@ fn header_cell(ui: &mut egui::Ui, text: &str, width: f32, right_aligned: bool) {
     let p = theme::current(ui.ctx());
     table_cell(ui, width, 28.0, right_aligned, |ui| {
         if text == "状态" {
-            ui.add_space(16.0);
+            ui.add_space(STATUS_BADGE_INSET);
         }
         ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(p.text_dim)).truncate());
     });
@@ -731,4 +1366,194 @@ fn table_cell(
         ui.set_max_width(width);
         content(ui);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+
+    fn process(name: &str, pid: u32, memory_mb: u64) -> ProcessInfo {
+        ProcessInfo {
+            name: name.to_string(),
+            pid,
+            cpu_usage: 0.0,
+            memory_mb,
+            is_whitelisted: false,
+            is_blacklisted: false,
+            is_protected: false,
+            parent_pid: None,
+            exe_path: None,
+            disk_read_kib_s: 0.0,
+            disk_write_kib_s: 0.0,
+        }
+    }
+
+    #[test]
+    fn groups_aggregate_metadata_and_sort_children_by_memory() {
+        let mut config = AppConfig::default();
+        config.whitelist.clear();
+        config.whitelist.insert("notepad.exe".to_string());
+
+        let mut chrome_a = process("chrome.exe", 10, 30);
+        chrome_a.cpu_usage = 5.0;
+        chrome_a.disk_read_kib_s = 100.0;
+        chrome_a.disk_write_kib_s = 50.0;
+
+        let mut chrome_b = process("chrome.exe", 11, 60);
+        chrome_b.cpu_usage = 2.0;
+        chrome_b.disk_read_kib_s = 200.0;
+        chrome_b.disk_write_kib_s = 25.0;
+        chrome_b.exe_path = Some(PathBuf::from(r"C:\Apps\chrome.exe"));
+
+        let mut chrome_c = process("CHROME.EXE", 12, 10);
+        chrome_c.cpu_usage = 1.0;
+
+        let notepad = process("notepad.exe", 20, 160);
+        let mut notepad_flags = notepad.clone();
+        notepad_flags.is_whitelisted = true;
+        let mut alpha = process("alpha.exe", 30, 50);
+        alpha.cpu_usage = 20.0;
+        alpha.disk_read_kib_s = 5.0;
+        let with_flags = vec![chrome_a, chrome_b, chrome_c, notepad_flags, alpha];
+        let groups = build_process_groups(&with_flags, &config, ProcessSort::MemoryDesc);
+        assert_eq!(
+            groups
+                .iter()
+                .map(|group| group.display_name.as_str())
+                .collect::<Vec<_>>(),
+            ["notepad.exe", "chrome.exe", "alpha.exe"]
+        );
+        let chrome = &groups[1];
+        assert_eq!(chrome.key, "chrome.exe");
+        assert_eq!(chrome.count, 3);
+        assert!((chrome.total_cpu - 8.0).abs() < 0.01);
+        assert_eq!(chrome.total_memory_mb, 100);
+        assert!((chrome.total_disk_kib_s - 375.0).abs() < 0.01);
+        assert_eq!(chrome.exe_path, Some(PathBuf::from(r"C:\Apps\chrome.exe")));
+        assert_eq!(chrome.closeable_count, 3);
+        assert!(!chrome.has_protected && !chrome.is_whitelisted && !chrome.is_blacklisted);
+        assert_eq!(
+            chrome
+                .processes
+                .iter()
+                .map(|child| child.pid)
+                .collect::<Vec<_>>(),
+            [11, 10, 12]
+        );
+        let notepad = &groups[0];
+        assert!(notepad.is_whitelisted);
+        assert_eq!(notepad.closeable_count, 0);
+
+        let by_cpu = build_process_groups(&with_flags, &config, ProcessSort::CpuDesc);
+        assert_eq!(
+            by_cpu
+                .iter()
+                .map(|group| group.display_name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha.exe", "chrome.exe", "notepad.exe"]
+        );
+        let by_disk = build_process_groups(&with_flags, &config, ProcessSort::DiskDesc);
+        assert_eq!(
+            by_disk
+                .iter()
+                .map(|group| group.display_name.as_str())
+                .collect::<Vec<_>>(),
+            ["chrome.exe", "alpha.exe", "notepad.exe"]
+        );
+        let by_name = build_process_groups(&with_flags, &config, ProcessSort::NameAsc);
+        assert_eq!(
+            by_name
+                .iter()
+                .map(|group| group.display_name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha.exe", "chrome.exe", "notepad.exe"]
+        );
+    }
+
+    #[test]
+    fn tree_size_filter_uses_total_group_memory() {
+        let mut config = AppConfig::default();
+        config.whitelist.clear();
+        let mut processes = Vec::new();
+        for index in 0..10u32 {
+            let mut entry = process("chrome.exe", 100 + index, 30);
+            entry.cpu_usage = 1.0;
+            processes.push(entry);
+        }
+        processes.push(process("tiny.exe", 200, 20));
+        let groups = build_process_groups(&processes, &config, ProcessSort::MemoryDesc);
+        let chrome = groups
+            .iter()
+            .find(|group| group.key == "chrome.exe")
+            .unwrap();
+        let tiny = groups.iter().find(|group| group.key == "tiny.exe").unwrap();
+        assert_eq!(chrome.total_memory_mb, 300);
+        assert!(tree_group_matches(chrome, "", true));
+        assert!(!tree_group_matches(tiny, "", true));
+        assert!(tree_group_matches(tiny, "", false));
+        assert!(tree_group_matches(chrome, "chr", true));
+        assert!(!tree_group_matches(chrome, "tiny", true));
+    }
+
+    #[test]
+    fn rate_labels_switch_units_cleanly() {
+        assert_eq!(format_rate_kib(0.0), "0.0 KB/s");
+        assert_eq!(format_rate_kib(99.94), "99.9 KB/s");
+        assert_eq!(format_rate_kib(100.0), "100 KB/s");
+        assert_eq!(format_rate_kib(2048.0), "2.0 MB/s");
+        assert_eq!(format_rate_kib(f32::NAN), "0.0 KB/s");
+    }
+
+    #[test]
+    fn flat_table_widths_keep_actions_above_floor_at_small_window() {
+        for total in [480.0, 520.0, 560.0, 590.0, 640.0, 800.0] {
+            let widths = table_widths(total);
+            assert!(
+                widths[6] >= ACTIONS_MIN_WIDTH || total - widths[0] < ACTIONS_MIN_WIDTH,
+                "total {total}: {widths:?}"
+            );
+            assert!(
+                widths[0] >= NAME_MIN_WIDTH.min(total),
+                "total {total}: {widths:?}"
+            );
+            let sum: f32 = widths.iter().sum();
+            assert!(sum <= total + 0.01, "total {total}: {widths:?}");
+        }
+        let widths = table_widths(590.0);
+        assert!(widths[6] >= ACTIONS_MIN_WIDTH, "{widths:?}");
+    }
+
+    #[test]
+    fn non_finite_metrics_do_not_break_sorting() {
+        let mut nan = process("nan.exe", 1, 50);
+        nan.cpu_usage = f32::NAN;
+        nan.disk_read_kib_s = f32::INFINITY;
+        let mut normal = process("normal.exe", 2, 40);
+        normal.cpu_usage = 5.0;
+        normal.disk_write_kib_s = 10.0;
+        let mut list = vec![nan, normal];
+        sort_processes(&mut list, ProcessSort::CpuDesc);
+        assert_eq!(list[0].name, "normal.exe");
+        sort_processes(&mut list, ProcessSort::DiskDesc);
+        assert_eq!(list[0].name, "normal.exe");
+    }
+
+    #[test]
+    fn flat_disk_sort_orders_by_combined_throughput() {
+        let mut first = process("first.exe", 1, 0);
+        first.disk_read_kib_s = 10.0;
+        first.disk_write_kib_s = 20.0;
+        let mut second = process("second.exe", 2, 0);
+        second.disk_read_kib_s = 5.0;
+        second.disk_write_kib_s = 100.0;
+        let mut list = vec![first, second];
+        sort_processes(&mut list, ProcessSort::DiskDesc);
+        assert_eq!(
+            list.iter()
+                .map(|item| item.name.as_str())
+                .collect::<Vec<_>>(),
+            ["second.exe", "first.exe"]
+        );
+    }
 }

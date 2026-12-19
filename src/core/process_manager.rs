@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
 /// Hard protection takes precedence over every user blacklist and UI action.
@@ -360,20 +361,28 @@ unsafe fn process_image_name(
 pub fn get_process_list() -> Vec<ProcessInfo> {
     let mut sys = System::new();
     sys.refresh_processes(ProcessesToUpdate::All);
-    // Process CPU counters need two samples; the UI calls this on a worker.
+    let started = std::time::Instant::now();
+    // Process CPU and disk counters need two samples; the UI calls this on a
+    // worker.
     std::thread::sleep(std::time::Duration::from_millis(200));
     sys.refresh_processes(ProcessesToUpdate::All);
+    let elapsed = started.elapsed().as_secs_f32().max(0.05);
     let mut processes: Vec<ProcessInfo> = sys
         .processes()
         .iter()
         .map(|(pid, process)| {
             let name = process.name().to_string_lossy().into_owned();
+            let usage = process.disk_usage();
             ProcessInfo {
                 is_protected: is_protected_process(&name) || pid.as_u32() == std::process::id(),
                 name,
                 pid: pid.as_u32(),
                 cpu_usage: process.cpu_usage(),
                 memory_mb: process.memory() / 1024 / 1024,
+                parent_pid: process.parent().map(Pid::as_u32),
+                exe_path: process.exe().map(Path::to_path_buf),
+                disk_read_kib_s: (usage.read_bytes as f32 / 1024.0) / elapsed,
+                disk_write_kib_s: (usage.written_bytes as f32 / 1024.0) / elapsed,
             }
         })
         .collect();
@@ -388,6 +397,71 @@ pub struct ProcessInfo {
     pub cpu_usage: f32,
     pub memory_mb: u64,
     pub is_protected: bool,
+    pub parent_pid: Option<u32>,
+    pub exe_path: Option<PathBuf>,
+    pub disk_read_kib_s: f32,
+    pub disk_write_kib_s: f32,
+}
+
+/// Convert a canonicalized Windows path into the ordinary drive or UNC form
+/// that Explorer accepts on its command line.
+fn strip_extended_path_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    let Some(rest) = text.strip_prefix(r"\\?\") else {
+        return path.to_path_buf();
+    };
+    if rest
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC\\"))
+    {
+        return PathBuf::from(format!(r"\\{}", &rest[4..]));
+    }
+    PathBuf::from(rest)
+}
+
+/// Format the Explorer command-line argument that selects a file. Explorer
+/// requires the `/select,` switch to stay unquoted while the path is quoted.
+fn format_explorer_select_arg(path: &Path) -> Result<String, String> {
+    let display = path
+        .to_str()
+        .ok_or_else(|| "无法打开文件位置：程序路径包含无法识别的字符".to_string())?;
+    if display.contains(['"', '\0', '\r', '\n']) {
+        return Err("无法打开文件位置：程序路径包含无效字符".to_string());
+    }
+    Ok(format!("/select,\"{display}\""))
+}
+
+/// Open Explorer with the executable selected. Validation happens before
+/// canonicalizing so missing or relative paths never reach the shell.
+pub fn open_process_location(exe_path: &Path) -> Result<(), String> {
+    if !exe_path.is_absolute() || !exe_path.is_file() {
+        return Err("无法定位程序文件：路径不存在或不是可执行文件".to_string());
+    }
+    let canonical = exe_path
+        .canonicalize()
+        .map_err(|error| format!("无法确认程序位置：{error}"))?;
+    if !canonical.is_file() {
+        return Err("无法定位程序文件：目标不是文件".to_string());
+    }
+    let display_path = strip_extended_path_prefix(&canonical);
+    let arg = format_explorer_select_arg(&display_path)?;
+    let explorer = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("explorer.exe"))
+        .unwrap_or_else(|| PathBuf::from("explorer.exe"));
+    let mut command = std::process::Command::new(explorer);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.raw_arg(arg);
+    }
+    #[cfg(not(windows))]
+    {
+        command.arg(arg);
+    }
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("无法打开文件位置：{error}"))
 }
 
 #[cfg(test)]
@@ -568,5 +642,62 @@ mod tests {
         assert!(validate_process_identity("chrome.exe", "notepad.exe").is_err());
         assert!(validate_process_identity("VALORANT.exe", "valorant.exe").is_err());
         assert!(validate_process_identity("chrome.exe", r"C:\Browser\CHROME.EXE").is_ok());
+    }
+
+    #[test]
+    fn open_process_location_rejects_relative_and_missing_paths() {
+        assert!(open_process_location(Path::new("relative-app.exe")).is_err());
+        let missing = std::env::temp_dir().join(format!(
+            "missing-game-accelerator-location-{}.exe",
+            std::process::id()
+        ));
+        assert!(open_process_location(&missing).is_err());
+    }
+
+    #[test]
+    fn explorer_location_strips_extended_path_prefixes() {
+        assert_eq!(
+            strip_extended_path_prefix(Path::new(r"\\?\C:\Apps\Game.exe")),
+            PathBuf::from(r"C:\Apps\Game.exe")
+        );
+        assert_eq!(
+            strip_extended_path_prefix(Path::new(r"\\?\UNC\server\share\Game.exe")),
+            PathBuf::from(r"\\server\share\Game.exe")
+        );
+        assert_eq!(
+            strip_extended_path_prefix(Path::new(r"\\?\unc\server\share\Game.exe")),
+            PathBuf::from(r"\\server\share\Game.exe")
+        );
+        assert_eq!(
+            strip_extended_path_prefix(Path::new(r"C:\Apps\Game.exe")),
+            PathBuf::from(r"C:\Apps\Game.exe")
+        );
+        assert_eq!(
+            strip_extended_path_prefix(Path::new(r"\\?\中文\app.exe")),
+            PathBuf::from(r"中文\app.exe")
+        );
+    }
+
+    #[test]
+    fn explorer_select_argument_keeps_switch_unquoted_and_path_quoted() {
+        assert_eq!(
+            format_explorer_select_arg(Path::new(r"C:\Program Files (x86)\App\app.exe")),
+            Ok(r#"/select,"C:\Program Files (x86)\App\app.exe""#.to_string())
+        );
+        assert_eq!(
+            format_explorer_select_arg(Path::new(r"C:\Apps, Tools\app.exe")),
+            Ok(r#"/select,"C:\Apps, Tools\app.exe""#.to_string())
+        );
+        for invalid in [
+            r#"C:\Apps\bad"name.exe"#,
+            "C:\\Apps\\line\nbreak.exe",
+            "C:\\Apps\\carriage\rreturn.exe",
+            "C:\\Apps\\nul\0byte.exe",
+        ] {
+            assert!(
+                format_explorer_select_arg(Path::new(invalid)).is_err(),
+                "{invalid}"
+            );
+        }
     }
 }

@@ -1,5 +1,6 @@
 use crate::config::AppConfig;
 use crate::core::game_scanner::DetectedGame;
+use crate::core::startup_manager::StartupItem;
 use crate::core::{BoostResult, BoostSession};
 use crate::monitor::{MonitorControl, SystemStats};
 use crate::ui::theme::{self, UiTheme};
@@ -62,11 +63,17 @@ pub struct GameAcceleratorApp {
     pub process_filter: String,
     pub process_sort: ProcessSort,
     pub process_status: Option<String>,
-    pub process_advanced: bool,
+    pub process_view: ProcessView,
+    pub process_expanded_groups: HashSet<String>,
     pub process_hide_small: bool,
     pub process_close_request: Option<Vec<ProcessInfo>>,
     pub process_refresh_busy: bool,
     pub process_list_initialized: bool,
+    pub startup_items: Vec<StartupItem>,
+    pub startup_filter: String,
+    pub startup_refresh_busy: bool,
+    pub startup_initialized: bool,
+    pub sysopt_startup_tab: bool,
     pub gpu_status: Option<String>,
     pub sysopt_status: Option<String>,
     pub is_boosting: bool,
@@ -92,6 +99,7 @@ pub struct GameAcceleratorApp {
     smoke_test: Option<crate::smoke_test::SmokeTest>,
     process_channel: BackgroundResult<ProcessUpdate>,
     game_scan_channel: BackgroundResult<GameScanUpdate>,
+    startup_channel: BackgroundResult<Result<Vec<StartupItem>, String>>,
 }
 
 enum BoostUpdate {
@@ -105,11 +113,20 @@ pub enum ActionTarget {
     Gpu,
 }
 
+/// Presentation mode for the process management page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProcessView {
+    Categories,
+    Tree,
+    List,
+}
+
 /// Sorting mode for the advanced process list view.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ProcessSort {
     MemoryDesc,
     CpuDesc,
+    DiskDesc,
     NameAsc,
 }
 
@@ -124,6 +141,10 @@ pub struct ProcessInfo {
     pub is_whitelisted: bool,
     pub is_blacklisted: bool,
     pub is_protected: bool,
+    pub parent_pid: Option<u32>,
+    pub exe_path: Option<std::path::PathBuf>,
+    pub disk_read_kib_s: f32,
+    pub disk_write_kib_s: f32,
 }
 
 impl ProcessInfo {
@@ -175,11 +196,17 @@ impl GameAcceleratorApp {
             process_filter: String::new(),
             process_sort: ProcessSort::MemoryDesc,
             process_status: None,
-            process_advanced: false,
+            process_view: ProcessView::Categories,
+            process_expanded_groups: HashSet::new(),
             process_hide_small: true,
             process_close_request: None,
             process_refresh_busy: false,
             process_list_initialized: false,
+            startup_items: Vec::new(),
+            startup_filter: String::new(),
+            startup_refresh_busy: false,
+            startup_initialized: false,
+            sysopt_startup_tab: false,
             gpu_status: None,
             sysopt_status: None,
             is_boosting: false,
@@ -205,6 +232,7 @@ impl GameAcceleratorApp {
             smoke_test: smoke_directory.map(crate::smoke_test::SmokeTest::new),
             process_channel: Arc::new(Mutex::new(None)),
             game_scan_channel: Arc::new(Mutex::new(None)),
+            startup_channel: Arc::new(Mutex::new(None)),
         };
         app.refresh_detected_games();
         app
@@ -404,6 +432,8 @@ impl GameAcceleratorApp {
                 Ok(message) => format!("✓ {}", message),
                 Err(error) => format!("⚠ {}", error),
             });
+            let refresh_startup =
+                matches!(target, ActionTarget::System) && self.startup_initialized;
             match target {
                 ActionTarget::System => self.sysopt_status = status,
                 ActionTarget::Gpu => {
@@ -416,6 +446,55 @@ impl GameAcceleratorApp {
             }
             self.action_busy = false;
             self.monitor_control.request_refresh();
+            if refresh_startup && !self.close_after_work && !self.exit_ready {
+                self.refresh_startup_items();
+            }
+        }
+    }
+
+    /// Load startup entries on a worker thread so registry enumeration never
+    /// blocks the UI frame.
+    pub fn refresh_startup_items(&mut self) {
+        if self.close_after_work || self.exit_ready || self.startup_refresh_busy {
+            return;
+        }
+        self.startup_refresh_busy = true;
+        let channel = self.startup_channel.clone();
+        std::thread::spawn(move || {
+            *channel.lock() = Some(crate::core::startup_manager::list_startup_items());
+        });
+    }
+
+    fn poll_startup_items(&mut self) {
+        let done = self.startup_channel.lock().take();
+        if let Some(result) = done {
+            self.startup_refresh_busy = false;
+            match result {
+                Ok(items) => {
+                    self.startup_items = items;
+                }
+                Err(error) => {
+                    self.sysopt_status = Some(format!("⚠ {}", error));
+                }
+            }
+            self.startup_initialized = true;
+        }
+    }
+
+    /// Open Explorer with the executable selected. Smoke captures and closing
+    /// frames never launch external windows.
+    pub fn open_process_location(&mut self, path: &std::path::Path) {
+        if self.smoke_test.is_some() || self.close_after_work || self.exit_ready {
+            return;
+        }
+        let message = match crate::core::process_manager::open_process_location(path) {
+            Ok(()) => "✓ 已在资源管理器中定位程序文件".to_string(),
+            Err(error) => format!("⚠ {}", error),
+        };
+        if self.current_page == Page::SystemOpt {
+            self.sysopt_status = Some(message);
+        } else {
+            self.process_status = Some(message);
         }
     }
 
@@ -485,6 +564,10 @@ impl GameAcceleratorApp {
                     pid: process.pid,
                     cpu_usage: process.cpu_usage,
                     memory_mb: process.memory_mb,
+                    parent_pid: process.parent_pid,
+                    exe_path: process.exe_path,
+                    disk_read_kib_s: process.disk_read_kib_s,
+                    disk_write_kib_s: process.disk_write_kib_s,
                 })
                 .collect();
             if status.is_some() {
@@ -654,13 +737,14 @@ impl eframe::App for GameAcceleratorApp {
         self.poll_action();
         self.poll_processes();
         self.poll_game_scan();
+        self.poll_startup_items();
         let stats = self.stats.lock().clone();
         if let Some(test) = &mut self.smoke_test {
             match test.poll(ctx, &stats) {
                 Ok(Some(page)) => {
                     self.current_page = page;
                     if page == Page::Process {
-                        self.process_advanced = test.process_list_view();
+                        self.process_view = test.process_view();
                     }
                 }
                 Ok(None) => {}
@@ -724,11 +808,10 @@ impl eframe::App for GameAcceleratorApp {
                         ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
                     ui.painter()
                         .rect_filled(rect, egui::Rounding::same(10.0), p.accent);
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "G",
-                        egui::FontId::proportional(23.0),
+                    crate::ui::icons::paint(
+                        ui.painter(),
+                        rect.shrink(7.0),
+                        crate::ui::icons::Icon::AppLogo,
                         p.accent_fg,
                     );
                     ui.vertical(|ui| {
@@ -965,11 +1048,17 @@ mod tests {
             process_filter: String::new(),
             process_sort: ProcessSort::MemoryDesc,
             process_status: None,
-            process_advanced: false,
+            process_view: ProcessView::Categories,
+            process_expanded_groups: HashSet::new(),
             process_hide_small: true,
             process_close_request: None,
             process_refresh_busy: false,
             process_list_initialized: false,
+            startup_items: Vec::new(),
+            startup_filter: String::new(),
+            startup_refresh_busy: false,
+            startup_initialized: false,
+            sysopt_startup_tab: false,
             gpu_status: None,
             sysopt_status: None,
             is_boosting: false,
@@ -995,6 +1084,7 @@ mod tests {
             smoke_test: None,
             process_channel: Arc::new(Mutex::new(None)),
             game_scan_channel: Arc::new(Mutex::new(None)),
+            startup_channel: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1012,6 +1102,10 @@ mod tests {
                 cpu_usage: 0.0,
                 memory_mb: 100,
                 is_protected: false,
+                parent_pid: None,
+                exe_path: None,
+                disk_read_kib_s: 0.0,
+                disk_write_kib_s: 0.0,
             }],
             None,
         ));
@@ -1140,6 +1234,10 @@ mod tests {
             is_whitelisted: false,
             is_blacklisted: false,
             is_protected: false,
+            parent_pid: None,
+            exe_path: None,
+            disk_read_kib_s: 0.0,
+            disk_write_kib_s: 0.0,
         }
     }
 
@@ -1271,6 +1369,10 @@ mod process_policy_tests {
             is_whitelisted: false,
             is_blacklisted: false,
             is_protected: false,
+            parent_pid: None,
+            exe_path: None,
+            disk_read_kib_s: 0.0,
+            disk_write_kib_s: 0.0,
         }
     }
 

@@ -369,6 +369,10 @@ mod tests {
             is_whitelisted: false,
             is_blacklisted: false,
             is_protected: false,
+            parent_pid: None,
+            exe_path: None,
+            disk_read_kib_s: 0.0,
+            disk_write_kib_s: 0.0,
         }
     }
 

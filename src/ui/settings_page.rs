@@ -402,7 +402,7 @@ fn blacklist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
             .clicked()
         {
             app.current_page = Page::Process;
-            app.process_advanced = true;
+            app.process_view = crate::app::ProcessView::List;
         }
     });
 

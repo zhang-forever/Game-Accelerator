@@ -7,6 +7,7 @@ pub mod gpu_manager;
 pub mod power_manager;
 pub mod process_category;
 pub mod process_manager;
+pub mod startup_manager;
 pub mod win_encoding;
 
 use game_mode::RegistryValue;

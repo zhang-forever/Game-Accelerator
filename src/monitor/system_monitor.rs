@@ -43,6 +43,19 @@ pub struct SystemStats {
     pub ram_history: VecDeque<f32>,
     #[serde(skip)]
     pub gpu_history: VecDeque<f32>,
+    /// Rolling disk and network telemetry kept out of diagnostics reports.
+    #[serde(skip)]
+    pub disk_read_mb_s: f32,
+    #[serde(skip)]
+    pub disk_write_mb_s: f32,
+    #[serde(skip)]
+    pub net_rx_kb_s: f32,
+    #[serde(skip)]
+    pub net_tx_kb_s: f32,
+    #[serde(skip)]
+    pub disk_history: VecDeque<f32>,
+    #[serde(skip)]
+    pub net_history: VecDeque<f32>,
     /// Lowercased executable names sampled with the slower GPU refresh.
     #[serde(skip)]
     pub running_process_names: HashSet<String>,
@@ -123,6 +136,8 @@ pub fn run_monitor(stats: Arc<Mutex<SystemStats>>, control: Arc<MonitorControl>)
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let mut sys = System::new();
+            let mut last_disk = Instant::now();
+            let mut disk_primed = false;
             run_worker(
                 &stats,
                 &control,
@@ -130,6 +145,27 @@ pub fn run_monitor(stats: Arc<Mutex<SystemStats>>, control: Arc<MonitorControl>)
                 false,
                 || {
                     sys.refresh_processes(sysinfo::ProcessesToUpdate::All);
+                    let now = Instant::now();
+                    let mut read_bytes = 0u64;
+                    let mut written_bytes = 0u64;
+                    for process in sys.processes().values() {
+                        let usage = process.disk_usage();
+                        read_bytes = read_bytes.saturating_add(usage.read_bytes);
+                        written_bytes = written_bytes.saturating_add(usage.written_bytes);
+                    }
+                    // The first refresh reports lifetime counters; skip that
+                    // baseline so startup activity is not shown as a spike.
+                    let (disk_read_mb_s, disk_write_mb_s) = if disk_primed {
+                        let elapsed = now.duration_since(last_disk).as_secs_f32().max(0.05);
+                        (
+                            read_bytes as f32 / (1024.0 * 1024.0) / elapsed,
+                            written_bytes as f32 / (1024.0 * 1024.0) / elapsed,
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    last_disk = now;
+                    disk_primed = true;
                     let mut next = SystemStats {
                         process_count: sys.processes().len(),
                         running_process_names: sys
@@ -142,6 +178,8 @@ pub fn run_monitor(stats: Arc<Mutex<SystemStats>>, control: Arc<MonitorControl>)
                             })
                             .filter(|name| !name.is_empty())
                             .collect(),
+                        disk_read_mb_s,
+                        disk_write_mb_s,
                         ..Default::default()
                     };
                     update_gpu(&mut next);
@@ -171,6 +209,10 @@ pub fn run_monitor(stats: Arc<Mutex<SystemStats>>, control: Arc<MonitorControl>)
         if !control.wait_until(Instant::now() + sysinfo::MINIMUM_CPU_UPDATE_INTERVAL, false) {
             return;
         }
+        let mut networks = sysinfo::Networks::new_with_refreshed_list();
+        let mut last_net = Instant::now();
+        let mut last_adapter_refresh = Instant::now();
+        const ADAPTER_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
         let mut native = SystemStats::default();
         run_worker(
             &stats,
@@ -180,12 +222,38 @@ pub fn run_monitor(stats: Arc<Mutex<SystemStats>>, control: Arc<MonitorControl>)
             || {
                 sys.refresh_memory();
                 sys.refresh_cpu_all();
+                // Adapters can appear after startup (VPN, USB tethering, Wi-Fi),
+                // so rescan the interface list periodically between counter reads.
+                if last_adapter_refresh.elapsed() >= ADAPTER_REFRESH_INTERVAL {
+                    networks.refresh_list();
+                    last_adapter_refresh = Instant::now();
+                }
+                networks.refresh();
+                let now = Instant::now();
+                let elapsed = now.duration_since(last_net).as_secs_f32().max(0.1);
+                last_net = now;
+                let mut rx_bytes = 0u64;
+                let mut tx_bytes = 0u64;
+                for (name, data) in &networks {
+                    if is_loopback_interface(name) {
+                        continue;
+                    }
+                    rx_bytes = rx_bytes.saturating_add(data.received());
+                    tx_bytes = tx_bytes.saturating_add(data.transmitted());
+                }
+                native.net_rx_kb_s = rx_bytes as f32 / 1024.0 / elapsed;
+                native.net_tx_kb_s = tx_bytes as f32 / 1024.0 / elapsed;
                 update_native_stats(&mut native, &sys);
                 native.clone()
             },
             publish_native,
         );
     });
+}
+
+fn is_loopback_interface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "lo" || lower.contains("loopback")
 }
 
 fn publish_native(stats: &mut SystemStats, next: SystemStats) {
@@ -197,13 +265,22 @@ fn publish_native(stats: &mut SystemStats, next: SystemStats) {
     stats.ram_used_gb = next.ram_used_gb;
     stats.ram_total_gb = next.ram_total_gb;
     stats.ram_usage_percent = next.ram_usage_percent;
+    stats.net_rx_kb_s = next.net_rx_kb_s;
+    stats.net_tx_kb_s = next.net_tx_kb_s;
     push_history(&mut stats.cpu_history, next.cpu_usage_total);
     push_history(&mut stats.ram_history, next.ram_usage_percent);
+    push_history(&mut stats.net_history, next.net_rx_kb_s + next.net_tx_kb_s);
 }
 
 fn publish_gpu(stats: &mut SystemStats, next: SystemStats) {
     stats.process_count = next.process_count;
     stats.running_process_names = next.running_process_names;
+    stats.disk_read_mb_s = next.disk_read_mb_s;
+    stats.disk_write_mb_s = next.disk_write_mb_s;
+    push_history(
+        &mut stats.disk_history,
+        next.disk_read_mb_s + next.disk_write_mb_s,
+    );
     stats.gpu_available = next.gpu_available;
     stats.gpu_name = next.gpu_name;
     stats.gpu_driver = next.gpu_driver;
@@ -458,6 +535,48 @@ mod tests {
         assert_eq!(stats.cpu_usage_total, 42.0);
         assert_eq!(stats.cpu_history, VecDeque::from([5.0, 42.0]));
         assert_eq!(stats.ram_history, VecDeque::from([10.0, 0.0]));
+    }
+
+    #[test]
+    fn telemetry_histories_record_disk_and_network_rates() {
+        let mut stats = SystemStats::default();
+        publish_gpu(
+            &mut stats,
+            SystemStats {
+                gpu_available: true,
+                gpu_usage: 10.0,
+                disk_read_mb_s: 2.5,
+                disk_write_mb_s: 0.5,
+                ..Default::default()
+            },
+        );
+        assert_eq!(stats.disk_read_mb_s, 2.5);
+        assert_eq!(stats.disk_write_mb_s, 0.5);
+        assert_eq!(stats.disk_history, VecDeque::from([3.0]));
+        publish_gpu(
+            &mut stats,
+            SystemStats {
+                disk_read_mb_s: 1.0,
+                disk_write_mb_s: 0.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(stats.disk_history, VecDeque::from([3.0, 1.0]));
+        publish_native(
+            &mut stats,
+            SystemStats {
+                net_rx_kb_s: 40.0,
+                net_tx_kb_s: 24.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(stats.net_rx_kb_s, 40.0);
+        assert_eq!(stats.net_tx_kb_s, 24.0);
+        assert_eq!(stats.net_history, VecDeque::from([64.0]));
+        assert_eq!(stats.disk_history, VecDeque::from([3.0, 1.0]));
+        assert!(is_loopback_interface("Loopback Pseudo-Interface 1"));
+        assert!(is_loopback_interface("lo"));
+        assert!(!is_loopback_interface("Ethernet"));
     }
 
     #[test]

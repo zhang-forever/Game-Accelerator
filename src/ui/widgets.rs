@@ -158,7 +158,20 @@ pub fn metric_card(
 }
 
 /// Rolling line chart with guide lines, a soft area fill, and a latest-value dot.
+/// Percentage metrics scale against a constant 0-100 range.
 pub fn sparkline(ui: &mut egui::Ui, samples: &VecDeque<f32>, color: egui::Color32, height: f32) {
+    sparkline_with_min_scale(ui, samples, color, height, 100.0);
+}
+
+/// Rolling line chart whose vertical scale never drops below `min_scale`, so
+/// small real-world rates stay readable and expand smoothly during bursts.
+pub fn sparkline_with_min_scale(
+    ui: &mut egui::Ui,
+    samples: &VecDeque<f32>,
+    color: egui::Color32,
+    height: f32,
+    min_scale: f32,
+) {
     let p = theme::current(ui.ctx());
     let height = height.max(12.0);
     let (rect, _) = ui.allocate_exact_size(
@@ -188,11 +201,16 @@ pub fn sparkline(ui: &mut egui::Ui, samples: &VecDeque<f32>, color: egui::Color3
     if !usable.is_positive() {
         return;
     }
+    let floor = if min_scale.is_finite() {
+        min_scale.max(1.0)
+    } else {
+        1.0
+    };
     let scale = samples
         .iter()
         .copied()
         .filter(|value| value.is_finite())
-        .fold(100.0_f32, f32::max)
+        .fold(floor, f32::max)
         .max(1.0);
     let point = |index: usize, value: f32| {
         let x = if samples.len() <= 1 {
@@ -259,7 +277,7 @@ pub fn sparkline(ui: &mut egui::Ui, samples: &VecDeque<f32>, color: egui::Color3
     }
 }
 
-pub fn toggle_switch(ui: &mut egui::Ui, on: bool) -> bool {
+pub fn toggle_switch_response(ui: &mut egui::Ui, on: bool) -> egui::Response {
     let p = theme::current(ui.ctx());
     let (rect, response) = ui.allocate_exact_size(egui::vec2(40.0, 24.0), egui::Sense::click());
     let on = ui.ctx().animate_bool(response.id, on);
@@ -282,7 +300,11 @@ pub fn toggle_switch(ui: &mut egui::Ui, on: bool) -> bool {
             egui::Stroke::new(1.0, theme::with_alpha(egui::Color32::BLACK, 32)),
         );
     }
-    response.clicked()
+    response
+}
+
+pub fn toggle_switch(ui: &mut egui::Ui, on: bool) -> bool {
+    toggle_switch_response(ui, on).clicked()
 }
 
 pub fn toggle_row(ui: &mut egui::Ui, title: &str, description: &str, on: bool) -> bool {

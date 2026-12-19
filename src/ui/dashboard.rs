@@ -11,6 +11,18 @@ use std::collections::VecDeque;
 
 const MAX_HERO_GAME_PILLS: usize = 6;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TelemetryTab {
+    Curves,
+    DiskNetwork,
+    Threads,
+}
+
+/// Disk charts keep a 10 MB/s floor and network charts a 64 KB/s floor so
+/// small real-world rates remain readable and expand smoothly during bursts.
+const DISK_CHART_MIN_SCALE_MB_S: f32 = 10.0;
+const NET_CHART_MIN_SCALE_KB_S: f32 = 64.0;
+
 pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     egui::ScrollArea::vertical()
         .id_salt("overview_content")
@@ -380,7 +392,10 @@ fn telemetry_card(stats: &SystemStats, ui: &mut egui::Ui) {
     let p = theme::current(ui.ctx());
     let width = ui.available_width();
     let tab_id = egui::Id::new("dashboard_telemetry_tab");
-    let mut curves = ui.data(|data| data.get_temp::<bool>(tab_id).unwrap_or(true));
+    let mut tab = ui.data(|data| {
+        data.get_temp::<TelemetryTab>(tab_id)
+            .unwrap_or(TelemetryTab::Curves)
+    });
 
     theme::card_frame(ui).show(ui, |ui| {
         ui.set_min_width((width - 32.0).max(10.0));
@@ -393,125 +408,245 @@ fn telemetry_card(stats: &SystemStats, ui: &mut egui::Ui) {
         );
         ui.add_space(2.0);
         ui.horizontal(|ui| {
-            if tab_pill(ui, "实时曲线", curves) {
-                curves = true;
-                ui.data_mut(|data| data.insert_temp(tab_id, curves));
+            if tab_pill(ui, "实时曲线", tab == TelemetryTab::Curves) {
+                tab = TelemetryTab::Curves;
             }
-            if tab_pill(ui, "线程负载", !curves) {
-                curves = false;
-                ui.data_mut(|data| data.insert_temp(tab_id, curves));
+            if tab_pill(ui, "磁盘与网络", tab == TelemetryTab::DiskNetwork) {
+                tab = TelemetryTab::DiskNetwork;
+            }
+            if tab_pill(ui, "线程负载", tab == TelemetryTab::Threads) {
+                tab = TelemetryTab::Threads;
             }
         });
-        if curves {
-            series_row(
-                ui,
-                "CPU",
-                &stats.cpu_history,
-                stats.cpu_usage_total,
-                p.chart,
-            );
-            series_row(
-                ui,
-                "内存",
-                &stats.ram_history,
-                stats.ram_usage_percent,
-                p.chart_ram,
-            );
-            if stats.gpu_available {
-                series_row(ui, "显卡", &stats.gpu_history, stats.gpu_usage, p.chart_gpu);
+        ui.data_mut(|data| data.insert_temp(tab_id, tab));
+        match tab {
+            TelemetryTab::Curves => {
+                series_row(
+                    ui,
+                    "CPU",
+                    &stats.cpu_history,
+                    stats.cpu_usage_total,
+                    p.chart,
+                );
+                series_row(
+                    ui,
+                    "内存",
+                    &stats.ram_history,
+                    stats.ram_usage_percent,
+                    p.chart_ram,
+                );
+                if stats.gpu_available {
+                    series_row(
+                        ui,
+                        "显卡",
+                        &stats.gpu_history,
+                        stats.gpu_usage,
+                        p.chart_gpu,
+                    );
+                }
             }
-        } else {
-            ui.label(
-                egui::RichText::new(&stats.cpu_name)
-                    .size(11.0)
-                    .color(p.text_dim),
-            );
-            egui::ScrollArea::vertical()
-                .id_salt("thread_loads")
-                .max_height(196.0)
-                .show(ui, |ui| {
-                    if stats.cpu_usage_per_core.is_empty() {
-                        ui.label(
-                            egui::RichText::new("正在采集资源信息…")
-                                .size(12.0)
-                                .color(p.text_secondary),
-                        );
-                    }
-                    for (row, usages) in stats.cpu_usage_per_core.chunks(2).enumerate() {
-                        ui.columns(2, |columns| {
-                            for (column, percent) in usages.iter().enumerate() {
-                                let ui = &mut columns[column];
-                                let width = ui.available_width();
-                                egui::Frame::none()
-                                    .fill(p.surface)
-                                    .rounding(egui::Rounding::same(8.0))
-                                    .inner_margin(egui::Margin::same(8.0))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width((width - 16.0).max(30.0));
-                                        ui.spacing_mut().item_spacing.y = 4.0;
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "线程 {:02}",
-                                                    row * 2 + column + 1
-                                                ))
-                                                .size(11.0)
-                                                .color(p.text_secondary),
+            TelemetryTab::DiskNetwork => {
+                let compact = ui.available_width() < 360.0;
+                let read = sanitize_rate(stats.disk_read_mb_s);
+                let write = sanitize_rate(stats.disk_write_mb_s);
+                let disk_value = format!("读 {read:.1} MB/s · 写 {write:.1} MB/s");
+                let disk_peak_text =
+                    format!("峰值 {:.1} MB/s", peak_sample(&stats.disk_history));
+                series_row_with(
+                    ui,
+                    "磁盘 I/O",
+                    &stats.disk_history,
+                    (&disk_value, &disk_peak_text),
+                    p.chart,
+                    DISK_CHART_MIN_SCALE_MB_S,
+                    compact,
+                );
+                let rx = sanitize_rate(stats.net_rx_kb_s);
+                let tx = sanitize_rate(stats.net_tx_kb_s);
+                let net_value = format!("下载 {} · 上传 {}", format_net_rate(rx), format_net_rate(tx));
+                let net_peak_text = format!(
+                    "峰值 {}",
+                    format_net_rate(peak_sample(&stats.net_history))
+                );
+                series_row_with(
+                    ui,
+                    "网络吞吐",
+                    &stats.net_history,
+                    (&net_value, &net_peak_text),
+                    p.chart_gpu,
+                    NET_CHART_MIN_SCALE_KB_S,
+                    compact,
+                );
+            }
+            TelemetryTab::Threads => {
+                ui.label(
+                    egui::RichText::new(&stats.cpu_name)
+                        .size(11.0)
+                        .color(p.text_dim),
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("thread_loads")
+                    .max_height(196.0)
+                    .show(ui, |ui| {
+                        if stats.cpu_usage_per_core.is_empty() {
+                            ui.label(
+                                egui::RichText::new("正在采集资源信息…")
+                                    .size(12.0)
+                                    .color(p.text_secondary),
+                            );
+                        }
+                        for (row, usages) in stats.cpu_usage_per_core.chunks(2).enumerate() {
+                            ui.columns(2, |columns| {
+                                for (column, percent) in usages.iter().enumerate() {
+                                    let ui = &mut columns[column];
+                                    let width = ui.available_width();
+                                    egui::Frame::none()
+                                        .fill(p.surface)
+                                        .rounding(egui::Rounding::same(8.0))
+                                        .inner_margin(egui::Margin::same(8.0))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width((width - 16.0).max(30.0));
+                                            ui.spacing_mut().item_spacing.y = 4.0;
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "线程 {:02}",
+                                                        row * 2 + column + 1
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(p.text_secondary),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "{percent:.0}%"
+                                                            ))
+                                                            .size(12.0)
+                                                            .strong()
+                                                            .color(theme::gauge_color(ui, *percent)),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(ui.available_width(), 3.0),
+                                                egui::Sense::hover(),
                                             );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "{percent:.0}%"
-                                                        ))
-                                                        .size(12.0)
-                                                        .strong()
-                                                        .color(theme::gauge_color(ui, *percent)),
-                                                    );
-                                                },
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                egui::Rounding::same(2.0),
+                                                p.card_bg,
+                                            );
+                                            ui.painter().rect_filled(
+                                                egui::Rect::from_min_size(
+                                                    rect.min,
+                                                    egui::vec2(
+                                                        rect.width()
+                                                            * (*percent / 100.0).clamp(0.0, 1.0),
+                                                        3.0,
+                                                    ),
+                                                ),
+                                                egui::Rounding::same(2.0),
+                                                theme::gauge_color(ui, *percent),
                                             );
                                         });
-                                        let (rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(ui.available_width(), 3.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        ui.painter().rect_filled(
-                                            rect,
-                                            egui::Rounding::same(2.0),
-                                            p.card_bg,
-                                        );
-                                        ui.painter().rect_filled(
-                                            egui::Rect::from_min_size(
-                                                rect.min,
-                                                egui::vec2(
-                                                    rect.width()
-                                                        * (*percent / 100.0).clamp(0.0, 1.0),
-                                                    3.0,
-                                                ),
-                                            ),
-                                            egui::Rounding::same(2.0),
-                                            theme::gauge_color(ui, *percent),
-                                        );
-                                    });
-                            }
-                        });
-                        ui.add_space(4.0);
-                    }
-                });
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+            }
         }
     });
 }
 
-fn series_row(ui: &mut egui::Ui, label: &str, samples: &VecDeque<f32>, value: f32, color: Color32) {
-    let p = theme::current(ui.ctx());
-    ui.spacing_mut().item_spacing.y = 2.0;
-    let peak = samples
+fn sanitize_rate(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn peak_sample(samples: &VecDeque<f32>) -> f32 {
+    samples
         .iter()
         .copied()
         .filter(|sample| sample.is_finite())
-        .fold(0.0_f32, f32::max);
+        .fold(0.0_f32, f32::max)
+}
+
+/// Network throughput keeps compact units for small rates and promotes to
+/// MB/s once a value crosses 1024 KB/s.
+fn format_net_rate(kb_per_s: f32) -> String {
+    let value = sanitize_rate(kb_per_s);
+    if value >= 1024.0 {
+        format!("{:.1} MB/s", value / 1024.0)
+    } else if value >= 10.0 {
+        format!("{value:.0} KB/s")
+    } else {
+        format!("{value:.1} KB/s")
+    }
+}
+
+fn series_row(ui: &mut egui::Ui, label: &str, samples: &VecDeque<f32>, value: f32, color: Color32) {
+    let peak = peak_sample(samples);
+    series_header(
+        ui,
+        label,
+        &format!("{value:.0}%"),
+        &format!("峰值 {peak:.0}%"),
+    );
+    widgets::sparkline(ui, samples, color, 20.0);
+}
+
+fn series_row_with(
+    ui: &mut egui::Ui,
+    label: &str,
+    samples: &VecDeque<f32>,
+    texts: (&str, &str),
+    color: Color32,
+    min_scale: f32,
+    compact: bool,
+) {
+    let (value_text, peak_text) = texts;
+    if compact {
+        let p = theme::current(ui.ctx());
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(
+                egui::RichText::new(label)
+                    .size(11.5)
+                    .color(p.text_secondary),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(value_text)
+                        .size(11.5)
+                        .strong()
+                        .color(p.text_primary),
+                );
+            });
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(egui::RichText::new(peak_text).size(10.0).color(p.text_dim));
+        });
+    } else {
+        series_header(ui, label, value_text, peak_text);
+    }
+    widgets::sparkline_with_min_scale(ui, samples, color, 20.0, min_scale);
+}
+
+fn series_header(ui: &mut egui::Ui, label: &str, value_text: &str, peak_text: &str) {
+    let p = theme::current(ui.ctx());
+    ui.spacing_mut().item_spacing.y = 2.0;
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         ui.label(
             egui::RichText::new(label)
                 .size(11.5)
@@ -519,19 +654,14 @@ fn series_row(ui: &mut egui::Ui, label: &str, samples: &VecDeque<f32>, value: f3
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
-                egui::RichText::new(format!("{value:.0}%"))
+                egui::RichText::new(value_text)
                     .size(11.5)
                     .strong()
                     .color(p.text_primary),
             );
-            ui.label(
-                egui::RichText::new(format!("峰值 {peak:.0}%"))
-                    .size(10.5)
-                    .color(p.text_dim),
-            );
+            ui.label(egui::RichText::new(peak_text).size(10.5).color(p.text_dim));
         });
     });
-    widgets::sparkline(ui, samples, color, 20.0);
 }
 
 fn tab_pill(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
@@ -640,7 +770,19 @@ fn system_status_card(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mu
                     .color(p.text_secondary),
             );
         }
-        ui.add_space(4.0);
+        ui.add_space(2.0);
+        let summary = format!(
+            "磁盘 读 {:.1} / 写 {:.1} MB/s · 网络 ↓ {} ↑ {}",
+            sanitize_rate(stats.disk_read_mb_s),
+            sanitize_rate(stats.disk_write_mb_s),
+            format_net_rate(stats.net_rx_kb_s),
+            format_net_rate(stats.net_tx_kb_s),
+        );
+        ui.add(
+            egui::Label::new(egui::RichText::new(&summary).size(10.5).color(p.text_dim)).truncate(),
+        )
+        .on_hover_text(summary);
+        ui.add_space(3.0);
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add(theme::secondary_button(ui, "进程管理").min_size(egui::vec2(96.0, 32.0)))

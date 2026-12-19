@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use crate::core::{command, win_encoding};
 
 pub const HIGH_PERF_GUID: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
@@ -34,7 +35,7 @@ fn powercfg(args: &[&str]) -> Result<Vec<u8>, String> {
     #[cfg(not(windows))]
     {
         let _ = args;
-        return Err("仅支持 Windows".to_string());
+        Err("仅支持 Windows".to_string())
     }
     #[cfg(windows)]
     {

@@ -4,14 +4,18 @@ use std::time::{Duration, Instant};
 
 /// Keep console utilities from opening a window over a running game.
 pub fn hidden_command(name: &str) -> Command {
-    let mut command = Command::new(name);
+    #[cfg(not(windows))]
+    {
+        Command::new(name)
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        let mut command = Command::new(name);
         command.creation_flags(CREATE_NO_WINDOW);
+        command
     }
-    command
 }
 
 /// Drain both pipes while waiting, so a verbose child cannot block the timeout.

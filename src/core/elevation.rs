@@ -51,6 +51,7 @@ fn token_is_elevated() -> Result<bool, String> {
 }
 
 /// Windows command-line argument quoting (no command shell is involved).
+#[cfg(any(windows, test))]
 fn quote_argument(argument: &str) -> String {
     let mut quoted = String::from("\"");
     let mut backslashes = 0;

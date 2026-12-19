@@ -132,6 +132,7 @@ pub fn normalize_gpu_path(path: &str) -> String {
     }
 }
 
+#[cfg(any(windows, test))]
 fn is_high_perf_preference(value: &str) -> bool {
     value.split(';').any(|part| {
         part.trim_matches(|c: char| c.is_whitespace() || c == '\0')

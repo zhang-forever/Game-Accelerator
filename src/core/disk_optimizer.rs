@@ -34,9 +34,12 @@ pub fn start_windows_search_service() -> Result<(), String> {
 
 // Documented SERVICE_STATUS::dwCurrentState values; keep parsing usable in
 // platform-independent tests without opening the service manager.
+#[cfg(any(windows, test))]
 const SERVICE_STOPPED_STATE: u32 = 1;
+#[cfg(any(windows, test))]
 const SERVICE_RUNNING_STATE: u32 = 4;
 
+#[cfg(any(windows, test))]
 fn service_state_from_code(state: u32) -> Option<bool> {
     match state {
         SERVICE_RUNNING_STATE => Some(true),

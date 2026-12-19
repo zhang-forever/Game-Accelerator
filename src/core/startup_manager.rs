@@ -2,7 +2,9 @@ use std::path::PathBuf;
 
 /// Upper bounds for registry value enumeration so malformed entries cannot
 /// cause unbounded allocations.
+#[cfg(windows)]
 const MAX_VALUE_NAME_UNITS: usize = 16_384;
+#[cfg(windows)]
 const MAX_VALUE_DATA_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +24,7 @@ pub struct StartupItem {
     pub enabled: bool,
 }
 
+#[cfg(windows)]
 fn scope_rank(scope: StartupScope) -> u8 {
     match scope {
         StartupScope::CurrentUser => 0,
@@ -32,6 +35,7 @@ fn scope_rank(scope: StartupScope) -> u8 {
 /// Windows stores the enabled state in StartupApproved values: the low bit of
 /// the first byte is clear for enabled entries and set for disabled entries.
 /// A missing or empty value means the startup entry is allowed to run.
+#[cfg(any(windows, test))]
 pub fn is_approved_enabled(bytes: Option<&[u8]>) -> bool {
     match bytes {
         None => true,
@@ -41,6 +45,7 @@ pub fn is_approved_enabled(bytes: Option<&[u8]>) -> bool {
 }
 
 /// Replace `%NAME%` tokens using `lookup`, leaving unknown tokens intact.
+#[cfg(any(windows, test))]
 fn expand_env_vars_with(input: &str, mut lookup: impl FnMut(&str) -> Option<String>) -> String {
     let mut output = String::with_capacity(input.len());
     let mut rest = input;
@@ -67,12 +72,14 @@ fn expand_env_vars_with(input: &str, mut lookup: impl FnMut(&str) -> Option<Stri
     output
 }
 
+#[cfg(any(windows, test))]
 fn expand_env_vars(input: &str) -> String {
     expand_env_vars_with(input, |name| std::env::var(name).ok())
 }
 
 /// Extract an executable path from a Run command line. Quoted commands end at
 /// the closing quote; unquoted commands end after an `.exe` token when present.
+#[cfg(any(windows, test))]
 pub fn extract_command_exe(command: &str) -> Option<PathBuf> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -112,6 +119,7 @@ pub fn extract_command_exe(command: &str) -> Option<PathBuf> {
 
 /// Build the standard 12-byte StartupApproved REG_BINARY payload. Disabled
 /// entries carry the current FILETIME in the trailing eight bytes.
+#[cfg(any(windows, test))]
 fn startup_approved_blob(enable: bool) -> [u8; 12] {
     let mut blob = [0u8; 12];
     if enable {
@@ -137,7 +145,7 @@ fn current_filetime() -> u64 {
     ((time.dwHighDateTime as u64) << 32) | time.dwLowDateTime as u64
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), test))]
 fn current_filetime() -> u64 {
     0
 }
@@ -562,9 +570,10 @@ mod tests {
         let (directory, exe) = temp_exe("env");
         let var_name = format!("GAME_ACCELERATOR_STARTUP_TEST_{}", std::process::id());
         std::env::set_var(&var_name, &directory);
-        let quoted = format!("\"%{var_name}%\\Sample App.exe\" --minimized");
+        let separator = std::path::MAIN_SEPARATOR;
+        let quoted = format!("\"%{var_name}%{separator}Sample App.exe\" --minimized");
         assert_eq!(extract_command_exe(&quoted), Some(exe.clone()));
-        let unquoted = format!("%{var_name}%\\Sample App.exe /silent");
+        let unquoted = format!("%{var_name}%{separator}Sample App.exe /silent");
         assert_eq!(extract_command_exe(&unquoted), Some(exe.clone()));
         std::env::remove_var(&var_name);
         let _ = std::fs::remove_dir_all(&directory);

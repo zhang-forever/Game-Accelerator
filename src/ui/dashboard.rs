@@ -7,7 +7,7 @@ use crate::core::game_scanner::KNOWN_GAMES;
 use crate::core::process_manager::normalize_exe_name;
 use crate::monitor::SystemStats;
 use egui::Color32;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 const MAX_HERO_GAME_PILLS: usize = 6;
 
@@ -38,6 +38,18 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                 system_status_card(app, &stats, &mut cols[1]);
             });
         });
+}
+
+/// Whether the selected game, or any alias recognized by its preset, is running.
+fn is_selected_game_running(selected_game: &str, running_names: &HashSet<String>) -> bool {
+    let normalized = normalize_exe_name(selected_game);
+    if running_names.contains(&normalized) {
+        return true;
+    }
+    KNOWN_GAMES
+        .iter()
+        .find(|preset| preset.matches_exe(selected_game))
+        .is_some_and(|preset| running_names.iter().any(|name| preset.matches_exe(name)))
 }
 
 fn session_card(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mut egui::Ui) {
@@ -117,9 +129,7 @@ fn session_card(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mut egui
                         .filter(|game| !game.trim().is_empty())
                     {
                         let name = game_display_name(game);
-                        let running = stats
-                            .running_process_names
-                            .contains(&crate::core::process_manager::normalize_exe_name(game));
+                        let running = is_selected_game_running(game, &stats.running_process_names);
                         if running {
                             widgets::pill_badge(
                                 ui,
@@ -798,4 +808,41 @@ fn system_status_card(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mu
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn running(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|name| normalize_exe_name(name)).collect()
+    }
+
+    #[test]
+    fn selected_game_detection_matches_crossfire_alias() {
+        assert!(is_selected_game_running(
+            "crossfire.exe",
+            &running(&["crossfire_x64.exe"])
+        ));
+        assert!(is_selected_game_running(
+            "crossfire_x64.exe",
+            &running(&["crossfire.exe"])
+        ));
+        assert!(is_selected_game_running(
+            "D:\\Games\\crossfire.exe",
+            &running(&["crossfire_x64.exe"])
+        ));
+        assert!(is_selected_game_running(
+            "League of Legends.exe",
+            &running(&["League of Legends.exe"])
+        ));
+        assert!(!is_selected_game_running(
+            "crossfire.exe",
+            &running(&["notepad.exe"])
+        ));
+        assert!(!is_selected_game_running(
+            "custom_game.exe",
+            &running(&["other.exe"])
+        ));
+    }
 }

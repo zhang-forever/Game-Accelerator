@@ -20,8 +20,48 @@ const STATUS_BADGE_INSET: f32 = 8.0;
 const ACTIONS_MIN_WIDTH: f32 = 166.0;
 const FLAT_FIXED_COLUMNS: [f32; 6] = [50.0, 48.0, 56.0, 74.0, 74.0, 172.0];
 
+/// Cached derived process views keyed by list/config versions and controls.
+#[derive(Default)]
+pub struct ProcessCache {
+    tree_key: Option<TreeCacheKey>,
+    tree_groups: Vec<ProcessGroup>,
+    tree_matching_count: usize,
+    tree_total_groups: usize,
+    flat_key: Option<FlatCacheKey>,
+    flat_indices: Vec<usize>,
+    flat_matching_count: usize,
+    category_key: Option<(u64, u64)>,
+    categories: Vec<CachedCategory>,
+}
+
+#[derive(PartialEq, Eq)]
+struct TreeCacheKey {
+    process_list_version: u64,
+    config_lists_version: u64,
+    sort: ProcessSort,
+    hide_small: bool,
+    filter_lower: String,
+}
+
+#[derive(PartialEq, Eq)]
+struct FlatCacheKey {
+    process_list_version: u64,
+    config_lists_version: u64,
+    sort: ProcessSort,
+    hide_small: bool,
+    filter_lower: String,
+}
+
+struct CachedCategory {
+    category: Category,
+    process_count: usize,
+    total_memory_mb: u64,
+    process_names: Vec<String>,
+    closeable_count: usize,
+    top_process_names: Vec<String>,
+}
+
 pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
-    app.sync_process_list_flags();
     let p = theme::current(ui.ctx());
     ui.horizontal(|ui| {
         for (view, label) in [
@@ -87,9 +127,29 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     show_close_confirmation(app, ui);
 }
 
+fn update_category_cache(app: &mut GameAcceleratorApp) {
+    let key = (app.process_list_version, app.config_lists_version);
+    if app.process_cache.category_key == Some(key) {
+        return;
+    }
+    app.process_cache.categories =
+        process_category::group_processes(&app.process_list, &app.config)
+            .into_iter()
+            .map(|group| CachedCategory {
+                category: group.category,
+                process_count: group.process_count,
+                total_memory_mb: group.total_memory_mb,
+                process_names: group.process_names,
+                closeable_count: group.closeable_count,
+                top_process_names: group.top_process_names,
+            })
+            .collect();
+    app.process_cache.category_key = Some(key);
+}
+
 fn show_categories(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     let p = theme::current(ui.ctx());
-    let groups = process_category::group_processes(&app.process_list, &app.config);
+    update_category_cache(app);
     let mut close_request: Option<(Category, Vec<String>)> = None;
 
     ui.horizontal(|ui| {
@@ -103,7 +163,7 @@ fn show_categories(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
             ui.label(
                 egui::RichText::new(format!(
                     "{} 类程序 · {} 个进程",
-                    groups.len(),
+                    app.process_cache.categories.len(),
                     app.process_list.len()
                 ))
                 .size(12.0)
@@ -123,7 +183,7 @@ fn show_categories(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
         .id_salt("process_categories")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            for group in &groups {
+            for group in &app.process_cache.categories {
                 let category = group.category;
                 let closeable = category != Category::System && group.closeable_count > 0;
 
@@ -237,6 +297,7 @@ struct ProcessGroup {
     is_blacklisted: bool,
     closeable_count: usize,
     processes: Vec<ProcessInfo>,
+    closeable: Vec<bool>,
 }
 
 fn build_process_groups(
@@ -260,6 +321,7 @@ fn build_process_groups(
             is_blacklisted: false,
             closeable_count: 0,
             processes: Vec::new(),
+            closeable: Vec::new(),
         });
         group.count += 1;
         group.total_cpu += process.cpu_usage;
@@ -271,9 +333,6 @@ fn build_process_groups(
         group.has_protected |= process.is_protected;
         group.is_whitelisted |= process.is_whitelisted;
         group.is_blacklisted |= process.is_blacklisted;
-        if process.can_close(config) {
-            group.closeable_count += 1;
-        }
         group.processes.push(process.clone());
     }
     let mut groups: Vec<ProcessGroup> = map.into_values().collect();
@@ -283,6 +342,16 @@ fn build_process_groups(
                 .cmp(&a.memory_mb)
                 .then_with(|| a.pid.cmp(&b.pid))
         });
+        group.closeable = group
+            .processes
+            .iter()
+            .map(|process| process.can_close(config))
+            .collect();
+        group.closeable_count = group
+            .closeable
+            .iter()
+            .filter(|&&can_close| can_close)
+            .count();
     }
     sort_process_groups(&mut groups, sort);
     groups
@@ -458,31 +527,43 @@ fn location_button(ui: &egui::Ui) -> egui::Button<'static> {
         .min_size(egui::vec2(40.0, 28.0))
 }
 
+fn update_tree_cache(app: &mut GameAcceleratorApp) {
+    let key = TreeCacheKey {
+        process_list_version: app.process_list_version,
+        config_lists_version: app.config_lists_version,
+        sort: app.process_sort,
+        hide_small: app.process_hide_small,
+        filter_lower: app.process_filter.to_lowercase(),
+    };
+    if app.process_cache.tree_key.as_ref() == Some(&key) {
+        return;
+    }
+    let groups = build_process_groups(&app.process_list, &app.config, key.sort);
+    let total_groups = groups.len();
+    let visible: Vec<ProcessGroup> = groups
+        .into_iter()
+        .filter(|group| tree_group_matches(group, &key.filter_lower, key.hide_small))
+        .collect();
+    app.process_cache.tree_matching_count = visible.len();
+    app.process_cache.tree_total_groups = total_groups;
+    app.process_cache.tree_groups = visible;
+    app.process_cache.tree_key = Some(key);
+}
+
 fn show_tree(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     let p = theme::current(ui.ctx());
-    let mut groups = build_process_groups(&app.process_list, &app.config, app.process_sort);
-    let (matching_count, total_groups) = {
-        let filter = app.process_filter.to_lowercase();
-        let matching = groups
-            .iter()
-            .filter(|group| tree_group_matches(group, &filter, app.process_hide_small))
-            .count();
-        (matching, groups.len())
-    };
-    if let Some(sort) = show_table_controls(
+    update_tree_cache(app);
+    let (matching_count, total_groups) = (
+        app.process_cache.tree_matching_count,
+        app.process_cache.tree_total_groups,
+    );
+    let _ = show_table_controls(
         app,
         ui,
         &format!("{} / {} 个应用", matching_count, total_groups),
         "搜索应用名称…",
-    ) {
-        sort_process_groups(&mut groups, sort);
-    }
-
-    let filter = app.process_filter.to_lowercase();
-    let visible: Vec<ProcessGroup> = groups
-        .into_iter()
-        .filter(|group| tree_group_matches(group, &filter, app.process_hide_small))
-        .collect();
+    );
+    update_tree_cache(app);
     let mut kill_request: Option<Vec<ProcessInfo>> = None;
     let mut blacklist_toggle: Option<(String, bool)> = None;
     let mut location_request: Option<PathBuf> = None;
@@ -514,7 +595,7 @@ fn show_tree(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     ui.separator();
                     ui.add_space(4.0);
 
-                    if visible.is_empty() {
+                    if app.process_cache.tree_groups.is_empty() {
                         ui.add_space(20.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
@@ -531,7 +612,7 @@ fn show_tree(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                         ui.add_space(20.0);
                     }
 
-                    for group in &visible {
+                    for group in &app.process_cache.tree_groups {
                         let expanded = group.count > 1
                             && app.process_expanded_groups.contains(&group.key);
                         let row_rect = egui::Rect::from_min_size(
@@ -651,7 +732,11 @@ fn show_tree(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                         ui.add_space(2.0);
 
                         if expanded {
-                            for child in &group.processes {
+                            for (child, can_close) in group
+                                .processes
+                                .iter()
+                                .zip(group.closeable.iter().copied())
+                            {
                                 let child_rect = egui::Rect::from_min_size(
                                     ui.next_widget_position(),
                                     egui::vec2(row_width, CHILD_ROW_HEIGHT + 4.0),
@@ -761,8 +846,6 @@ fn show_tree(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                                                 true,
                                                 |ui| {
                                                     compact_actions(ui);
-                                                    let can_close =
-                                                        child.can_close(&app.config);
                                                     if ui
                                                         .add_enabled(can_close, end_button(ui))
                                                         .on_hover_text(
@@ -884,16 +967,62 @@ fn apply_blacklist_toggle(app: &mut GameAcceleratorApp, name: &str, add: bool) {
     app.save_config();
 }
 
-fn show_advanced(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
-    let p = theme::current(ui.ctx());
-    let filter = app.process_filter.to_lowercase();
-    let matching_count = app
+fn update_flat_cache(app: &mut GameAcceleratorApp) {
+    let key = FlatCacheKey {
+        process_list_version: app.process_list_version,
+        config_lists_version: app.config_lists_version,
+        sort: app.process_sort,
+        hide_small: app.process_hide_small,
+        filter_lower: app.process_filter.to_lowercase(),
+    };
+    if app.process_cache.flat_key.as_ref() == Some(&key) {
+        return;
+    }
+    let mut indices: Vec<usize> = app
         .process_list
         .iter()
-        .filter(|process| filter.is_empty() || process.name.to_lowercase().contains(&filter))
-        .filter(|process| !app.process_hide_small || process.memory_mb >= SMALL_PROCESS_MB)
-        .count();
+        .enumerate()
+        .filter(|(_, process)| {
+            key.filter_lower.is_empty() || process.name.to_lowercase().contains(&key.filter_lower)
+        })
+        .filter(|(_, process)| !key.hide_small || process.memory_mb >= SMALL_PROCESS_MB)
+        .map(|(index, _)| index)
+        .collect();
+    sort_process_indices(&mut indices, &app.process_list, key.sort);
+    app.process_cache.flat_matching_count = indices.len();
+    app.process_cache.flat_indices = indices;
+    app.process_cache.flat_key = Some(key);
+}
 
+fn sort_process_indices(indices: &mut [usize], processes: &[ProcessInfo], sort: ProcessSort) {
+    match sort {
+        ProcessSort::MemoryDesc => {
+            indices.sort_by_key(|&index| std::cmp::Reverse(processes[index].memory_mb))
+        }
+        ProcessSort::CpuDesc => indices.sort_by(|&a, &b| {
+            finite_metric(processes[b].cpu_usage).total_cmp(&finite_metric(processes[a].cpu_usage))
+        }),
+        ProcessSort::DiskDesc => indices.sort_by(|&a, &b| {
+            let a_disk = finite_metric(processes[a].disk_read_kib_s)
+                + finite_metric(processes[a].disk_write_kib_s);
+            let b_disk = finite_metric(processes[b].disk_read_kib_s)
+                + finite_metric(processes[b].disk_write_kib_s);
+            b_disk.total_cmp(&a_disk)
+        }),
+        ProcessSort::NameAsc => indices.sort_by(|&a, &b| {
+            processes[a]
+                .name
+                .to_lowercase()
+                .cmp(&processes[b].name.to_lowercase())
+                .then_with(|| processes[a].pid.cmp(&processes[b].pid))
+        }),
+    }
+}
+
+fn show_advanced(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
+    let p = theme::current(ui.ctx());
+    update_flat_cache(app);
+    let matching_count = app.process_cache.flat_matching_count;
     let _ = show_table_controls(
         app,
         ui,
@@ -904,18 +1033,8 @@ fn show_advanced(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
         ),
         "搜索进程名称…",
     );
-
-    // Sorting and display limits retain the existing list behavior.
-    let filter = app.process_filter.to_lowercase();
-    sort_processes(&mut app.process_list, app.process_sort);
-    let processes: Vec<ProcessInfo> = app
-        .process_list
-        .iter()
-        .filter(|process| filter.is_empty() || process.name.to_lowercase().contains(&filter))
-        .filter(|process| !app.process_hide_small || process.memory_mb >= SMALL_PROCESS_MB)
-        .take(PROCESS_LIST_LIMIT)
-        .cloned()
-        .collect();
+    update_flat_cache(app);
+    let matching_count = app.process_cache.flat_matching_count;
     let mut kill_request: Option<(u32, String)> = None;
     let mut blacklist_toggle: Option<(String, bool)> = None;
     let mut location_request: Option<PathBuf> = None;
@@ -947,7 +1066,7 @@ fn show_advanced(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     ui.separator();
                     ui.add_space(4.0);
 
-                    if processes.is_empty() {
+                    if matching_count == 0 {
                         ui.add_space(20.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
@@ -964,7 +1083,13 @@ fn show_advanced(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                         ui.add_space(20.0);
                     }
 
-                    for process in &processes {
+                    for &index in app
+                        .process_cache
+                        .flat_indices
+                        .iter()
+                        .take(PROCESS_LIST_LIMIT)
+                    {
+                        let process = &app.process_list[index];
                         let row_rect = egui::Rect::from_min_size(
                             ui.next_widget_position(),
                             egui::vec2(row_width, TABLE_ROW_HEIGHT + 8.0),
@@ -1194,21 +1319,6 @@ fn show_close_confirmation(app: &mut GameAcceleratorApp, ui: &egui::Ui) {
     }
     if confirm || cancel || !open {
         app.process_close_request = None;
-    }
-}
-
-fn sort_processes(list: &mut [ProcessInfo], sort: ProcessSort) {
-    match sort {
-        ProcessSort::MemoryDesc => list.sort_by_key(|process| std::cmp::Reverse(process.memory_mb)),
-        ProcessSort::CpuDesc => {
-            list.sort_by(|a, b| finite_metric(b.cpu_usage).total_cmp(&finite_metric(a.cpu_usage)))
-        }
-        ProcessSort::DiskDesc => list.sort_by(|a, b| {
-            let a_disk = finite_metric(a.disk_read_kib_s) + finite_metric(a.disk_write_kib_s);
-            let b_disk = finite_metric(b.disk_read_kib_s) + finite_metric(b.disk_write_kib_s);
-            b_disk.total_cmp(&a_disk)
-        }),
-        ProcessSort::NameAsc => list.sort_by_key(|process| process.name.to_lowercase()),
     }
 }
 
@@ -1532,11 +1642,13 @@ mod tests {
         let mut normal = process("normal.exe", 2, 40);
         normal.cpu_usage = 5.0;
         normal.disk_write_kib_s = 10.0;
-        let mut list = vec![nan, normal];
-        sort_processes(&mut list, ProcessSort::CpuDesc);
-        assert_eq!(list[0].name, "normal.exe");
-        sort_processes(&mut list, ProcessSort::DiskDesc);
-        assert_eq!(list[0].name, "normal.exe");
+        let list = vec![nan, normal];
+        let mut indices = vec![0, 1];
+        sort_process_indices(&mut indices, &list, ProcessSort::CpuDesc);
+        assert_eq!(list[indices[0]].name, "normal.exe");
+        indices = vec![0, 1];
+        sort_process_indices(&mut indices, &list, ProcessSort::DiskDesc);
+        assert_eq!(list[indices[0]].name, "normal.exe");
     }
 
     #[test]
@@ -1547,13 +1659,33 @@ mod tests {
         let mut second = process("second.exe", 2, 0);
         second.disk_read_kib_s = 5.0;
         second.disk_write_kib_s = 100.0;
-        let mut list = vec![first, second];
-        sort_processes(&mut list, ProcessSort::DiskDesc);
+        let list = vec![first, second];
+        let mut indices = vec![0, 1];
+        sort_process_indices(&mut indices, &list, ProcessSort::DiskDesc);
         assert_eq!(
-            list.iter()
-                .map(|item| item.name.as_str())
+            indices
+                .iter()
+                .map(|&index| list[index].name.as_str())
                 .collect::<Vec<_>>(),
             ["second.exe", "first.exe"]
+        );
+    }
+
+    #[test]
+    fn name_sort_ties_break_by_pid() {
+        let list = vec![
+            process("Same.exe", 30, 10),
+            process("same.exe", 10, 10),
+            process("alpha.exe", 50, 10),
+        ];
+        let mut indices = vec![0, 1, 2];
+        sort_process_indices(&mut indices, &list, ProcessSort::NameAsc);
+        assert_eq!(
+            indices
+                .iter()
+                .map(|&index| list[index].pid)
+                .collect::<Vec<_>>(),
+            [50, 10, 30]
         );
     }
 }

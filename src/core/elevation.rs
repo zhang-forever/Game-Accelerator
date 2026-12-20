@@ -75,6 +75,28 @@ fn quote_argument(argument: &str) -> String {
     quoted
 }
 
+/// Describe a failed `ShellExecuteW` result (`<= 32`) using its documented
+/// return codes instead of a potentially stale `GetLastError` value.
+#[cfg(any(windows, test))]
+fn shell_execute_error(launched: isize) -> String {
+    let reason = match launched {
+        0 | 8 => "内存不足，无法完成启动",
+        2 => "找不到指定的程序文件",
+        3 => "找不到指定的路径",
+        5 => "访问被拒绝",
+        11 => "可执行文件格式无效",
+        26 => "发生共享冲突",
+        27 => "文件关联不完整",
+        28 => "DDE 事务超时",
+        29 => "DDE 事务失败",
+        30 => "DDE 事务繁忙",
+        31 => "没有与指定文件关联的应用程序",
+        32 => "无法加载所需的动态链接库",
+        _ => "系统返回未知错误",
+    };
+    format!("管理员启动失败 (ShellExecute={launched})：{reason}")
+}
+
 /// Explicit user-triggered UAC relaunch. Forward the original arguments,
 /// including the config directory, and report cancellation/failure accurately.
 pub fn try_elevate_if_needed() -> Result<bool, String> {
@@ -85,7 +107,7 @@ pub fn try_elevate_if_needed() -> Result<bool, String> {
     {
         use std::os::windows::ffi::OsStrExt;
         use std::ptr::{null, null_mut};
-        use windows_sys::Win32::Foundation::{GetLastError, ERROR_CANCELLED};
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError, ERROR_CANCELLED};
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
         let executable =
@@ -103,8 +125,10 @@ pub fn try_elevate_if_needed() -> Result<bool, String> {
         let parameters: Vec<u16> = parameters.encode_utf16().chain(Some(0)).collect();
         let verb: Vec<u16> = "runas".encode_utf16().chain(Some(0)).collect();
         // SAFETY: All UTF-16 arguments are terminated; ShellExecuteW returns a
-        // value greater than 32 only when it accepted the launch request.
+        // value greater than 32 only when it accepted the launch request. The
+        // thread error is cleared first so a stale value cannot be reported.
         unsafe {
+            SetLastError(0);
             let launched = ShellExecuteW(
                 null_mut(),
                 verb.as_ptr(),
@@ -120,10 +144,7 @@ pub fn try_elevate_if_needed() -> Result<bool, String> {
             if code == ERROR_CANCELLED {
                 Err("已取消管理员权限请求，当前窗口保持打开".to_string())
             } else {
-                Err(format!(
-                    "管理员启动失败 (ShellExecute={launched})：{}",
-                    std::io::Error::from_raw_os_error(code as i32)
-                ))
+                Err(shell_execute_error(launched))
             }
         }
     }
@@ -151,5 +172,22 @@ mod tests {
             quote_argument("路径 & name; value"),
             "\"路径 & name; value\""
         );
+    }
+
+    #[test]
+    fn shell_execute_errors_describe_return_codes() {
+        assert!(shell_execute_error(0).contains("内存"));
+        assert!(shell_execute_error(8).contains("内存"));
+        assert!(shell_execute_error(2).contains("程序文件"));
+        assert!(shell_execute_error(3).contains("路径"));
+        assert!(shell_execute_error(5).contains("访问被拒绝"));
+        assert!(shell_execute_error(11).contains("格式"));
+        for code in 26..=32 {
+            let message = shell_execute_error(code);
+            assert!(message.contains(&format!("ShellExecute={code}")));
+            assert!(!message.contains("未知错误"));
+        }
+        assert!(shell_execute_error(99).contains("ShellExecute=99"));
+        assert!(shell_execute_error(99).contains("未知错误"));
     }
 }

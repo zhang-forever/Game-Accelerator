@@ -79,6 +79,10 @@ pub struct GameAcceleratorApp {
     pub is_boosting: bool,
     pub is_admin: bool,
     pub settings_status: Option<String>,
+    pub config_load_failed: bool,
+    pub config_lists_version: u64,
+    pub process_list_version: u64,
+    pub process_cache: crate::ui::process_page::ProcessCache,
     pub is_restoring: bool,
     pub action_busy: bool,
     pub boost_session: Option<BoostSession>,
@@ -93,6 +97,8 @@ pub struct GameAcceleratorApp {
     game_scan_generation: u64,
     boost_channel: BackgroundResult<BoostUpdate>,
     action_channel: BackgroundResult<ActionUpdate>,
+    location_channel: BackgroundResult<(LocationTarget, Result<(), String>)>,
+    location_busy: bool,
     monitor_control: Arc<MonitorControl>,
     close_after_work: bool,
     exit_ready: bool,
@@ -111,6 +117,12 @@ enum BoostUpdate {
 pub enum ActionTarget {
     System,
     Gpu,
+}
+
+#[derive(Clone, Copy)]
+enum LocationTarget {
+    Process,
+    System,
 }
 
 /// Presentation mode for the process management page.
@@ -148,6 +160,7 @@ pub struct ProcessInfo {
 }
 
 impl ProcessInfo {
+    #[cfg(test)]
     fn refresh_membership(&mut self, config: &AppConfig) {
         use crate::core::process_manager::matches_process_name;
         self.is_whitelisted = matches_process_name(&self.name, &config.whitelist);
@@ -171,9 +184,9 @@ impl GameAcceleratorApp {
         cc: &eframe::CreationContext<'_>,
         smoke_directory: Option<std::path::PathBuf>,
     ) -> Self {
-        let (config, settings_status) = match AppConfig::load() {
-            Ok(config) => (config, None),
-            Err(error) => (AppConfig::default(), Some(format!("⚠ {}", error))),
+        let (config, config_load_failed, settings_status) = match AppConfig::load() {
+            Ok(config) => (config, false, None),
+            Err(error) => (AppConfig::default(), true, Some(format!("⚠ {}", error))),
         };
         theme::apply(&cc.egui_ctx, config.ui_theme);
 
@@ -213,6 +226,10 @@ impl GameAcceleratorApp {
             is_admin: crate::core::elevation::is_elevated(),
             boost_channel: Arc::new(Mutex::new(None)),
             settings_status,
+            config_load_failed,
+            config_lists_version: 0,
+            process_list_version: 0,
+            process_cache: crate::ui::process_page::ProcessCache::default(),
             is_restoring: false,
             action_busy: false,
             boost_session: None,
@@ -226,6 +243,8 @@ impl GameAcceleratorApp {
             game_scan_initialized: false,
             game_scan_generation: 0,
             action_channel: Arc::new(Mutex::new(None)),
+            location_channel: Arc::new(Mutex::new(None)),
+            location_busy: false,
             monitor_control,
             close_after_work: false,
             exit_ready: false,
@@ -418,10 +437,39 @@ impl GameAcceleratorApp {
         if self.close_after_work || self.exit_ready || self.smoke_test.is_some() {
             return;
         }
+        if self.config_load_failed {
+            self.settings_status = Some(
+                "⚠ 原配置文件未能正常加载，已保留；请到「偏好设置」点击「保存设置」或「恢复默认」以备份后覆盖"
+                    .to_string(),
+            );
+            return;
+        }
         self.settings_status = Some(match self.config.save() {
             Ok(()) => "✓ 设置已保存".to_string(),
             Err(error) => format!("⚠ {}", error),
         });
+    }
+
+    /// Save the configuration after backing up a malformed original file.
+    /// Only an explicit action on the preferences page reaches this path.
+    pub fn overwrite_config_with_backup(&mut self) {
+        if self.close_after_work || self.exit_ready || self.smoke_test.is_some() {
+            return;
+        }
+        match self.config.save_with_backup() {
+            Ok(backup) => {
+                self.config_load_failed = false;
+                self.settings_status = Some(match backup {
+                    Some(path) => {
+                        format!("✓ 设置已保存，原配置已备份至 {}", path.display())
+                    }
+                    None => "✓ 设置已保存".to_string(),
+                });
+            }
+            Err(error) => {
+                self.settings_status = Some(format!("⚠ {}", error));
+            }
+        }
     }
 
     fn poll_action(&mut self) {
@@ -481,20 +529,42 @@ impl GameAcceleratorApp {
         }
     }
 
-    /// Open Explorer with the executable selected. Smoke captures and closing
-    /// frames never launch external windows.
+    /// Open Explorer with the executable selected. The filesystem checks and
+    /// Explorer launch run on a worker thread so slow paths never stall a frame.
     pub fn open_process_location(&mut self, path: &std::path::Path) {
-        if self.smoke_test.is_some() || self.close_after_work || self.exit_ready {
+        if self.smoke_test.is_some()
+            || self.close_after_work
+            || self.exit_ready
+            || self.location_busy
+        {
             return;
         }
-        let message = match crate::core::process_manager::open_process_location(path) {
-            Ok(()) => "✓ 已在资源管理器中定位程序文件".to_string(),
-            Err(error) => format!("⚠ {}", error),
-        };
-        if self.current_page == Page::SystemOpt {
-            self.sysopt_status = Some(message);
+        self.location_busy = true;
+        let target = if self.current_page == Page::SystemOpt {
+            LocationTarget::System
         } else {
-            self.process_status = Some(message);
+            LocationTarget::Process
+        };
+        let path = path.to_path_buf();
+        let channel = self.location_channel.clone();
+        std::thread::spawn(move || {
+            let result = crate::core::process_manager::open_process_location(&path);
+            *channel.lock() = Some((target, result));
+        });
+    }
+
+    fn poll_location(&mut self) {
+        let done = self.location_channel.lock().take();
+        if let Some((target, result)) = done {
+            self.location_busy = false;
+            let message = match result {
+                Ok(()) => "✓ 已在资源管理器中定位程序文件".to_string(),
+                Err(error) => format!("⚠ {}", error),
+            };
+            match target {
+                LocationTarget::System => self.sysopt_status = Some(message),
+                LocationTarget::Process => self.process_status = Some(message),
+            }
         }
     }
 
@@ -551,14 +621,8 @@ impl GameAcceleratorApp {
             self.process_list = processes
                 .into_iter()
                 .map(|process| ProcessInfo {
-                    is_whitelisted: crate::core::process_manager::matches_process_name(
-                        &process.name,
-                        &self.config.whitelist,
-                    ),
-                    is_blacklisted: crate::core::process_manager::matches_process_name(
-                        &process.name,
-                        &self.config.blacklist,
-                    ),
+                    is_whitelisted: false,
+                    is_blacklisted: false,
                     is_protected: process.is_protected,
                     name: process.name,
                     pid: process.pid,
@@ -570,6 +634,8 @@ impl GameAcceleratorApp {
                     disk_write_kib_s: process.disk_write_kib_s,
                 })
                 .collect();
+            self.process_list_version = self.process_list_version.wrapping_add(1);
+            self.sync_process_list_flags();
             if status.is_some() {
                 self.process_status = status;
             }
@@ -580,9 +646,25 @@ impl GameAcceleratorApp {
 
     /// Recompute whitelist and blacklist membership for every listed process.
     pub fn sync_process_list_flags(&mut self) {
+        use crate::core::process_manager::normalize_exe_name;
+        let whitelist: HashSet<String> = self
+            .config
+            .whitelist
+            .iter()
+            .map(|entry| normalize_exe_name(entry))
+            .collect();
+        let blacklist: HashSet<String> = self
+            .config
+            .blacklist
+            .iter()
+            .map(|entry| normalize_exe_name(entry))
+            .collect();
         for process in &mut self.process_list {
-            process.refresh_membership(&self.config);
+            let name = normalize_exe_name(&process.name);
+            process.is_whitelisted = whitelist.contains(&name);
+            process.is_blacklisted = blacklist.contains(&name);
         }
+        self.config_lists_version = self.config_lists_version.wrapping_add(1);
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
@@ -735,22 +817,25 @@ impl eframe::App for GameAcceleratorApp {
         // Pick up the result of any in-flight background boost.
         self.poll_boost();
         self.poll_action();
+        self.poll_location();
         self.poll_processes();
         self.poll_game_scan();
         self.poll_startup_items();
-        let stats = self.stats.lock().clone();
-        if let Some(test) = &mut self.smoke_test {
-            match test.poll(ctx, &stats) {
-                Ok(Some(page)) => {
-                    self.current_page = page;
-                    if page == Page::Process {
-                        self.process_view = test.process_view();
+        if self.smoke_test.is_some() {
+            let stats = self.stats.lock().clone();
+            if let Some(test) = &mut self.smoke_test {
+                match test.poll(ctx, &stats) {
+                    Ok(Some(page)) => {
+                        self.current_page = page;
+                        if page == Page::Process {
+                            self.process_view = test.process_view();
+                        }
                     }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    eprintln!("{}", error);
-                    std::process::exit(1);
+                    Ok(None) => {}
+                    Err(error) => {
+                        eprintln!("{}", error);
+                        std::process::exit(1);
+                    }
                 }
             }
         }
@@ -950,8 +1035,11 @@ impl eframe::App for GameAcceleratorApp {
             });
         let page_ready = self.current_page != Page::Process
             || (!self.process_refresh_busy && !self.process_list.is_empty());
-        if let Some(test) = self.smoke_test.as_mut().filter(|_| page_ready) {
-            test.request_capture(ctx, &stats);
+        if page_ready && self.smoke_test.is_some() {
+            let stats = self.stats.lock().clone();
+            if let Some(test) = self.smoke_test.as_mut() {
+                test.request_capture(ctx, &stats);
+            }
         }
     }
 
@@ -1064,6 +1152,10 @@ mod tests {
             is_boosting: false,
             is_admin: false,
             settings_status: None,
+            config_load_failed: false,
+            config_lists_version: 0,
+            process_list_version: 0,
+            process_cache: crate::ui::process_page::ProcessCache::default(),
             is_restoring: false,
             action_busy: false,
             boost_session: None,
@@ -1078,6 +1170,8 @@ mod tests {
             game_scan_generation: 0,
             boost_channel: Arc::new(Mutex::new(None)),
             action_channel: Arc::new(Mutex::new(None)),
+            location_channel: Arc::new(Mutex::new(None)),
+            location_busy: false,
             monitor_control: Arc::new(MonitorControl::default()),
             close_after_work: false,
             exit_ready: false,
@@ -1086,6 +1180,91 @@ mod tests {
             game_scan_channel: Arc::new(Mutex::new(None)),
             startup_channel: Arc::new(Mutex::new(None)),
         }
+    }
+
+    #[test]
+    fn save_config_refuses_malformed_overwrite_until_explicit_backup() {
+        let mut app = idle_app();
+        app.config_load_failed = true;
+        app.config.selected_game = Some("crossfire.exe".to_string());
+        app.save_config();
+        assert!(app.config_load_failed);
+        assert!(app
+            .settings_status
+            .as_deref()
+            .is_some_and(|status| status.starts_with('⚠') && status.contains("已保留")));
+
+        app.smoke_test = Some(crate::smoke_test::SmokeTest::new(std::env::temp_dir()));
+        app.overwrite_config_with_backup();
+        assert!(app.config_load_failed);
+    }
+
+    #[test]
+    fn duplicate_location_request_is_ignored_while_busy() {
+        let mut app = idle_app();
+        app.current_page = Page::SystemOpt;
+        app.location_busy = true;
+        *app.location_channel.lock() = Some((LocationTarget::System, Err("in flight".to_string())));
+        let missing = std::env::temp_dir().join(format!(
+            "game-accelerator-missing-location-{}.exe",
+            std::process::id()
+        ));
+        app.open_process_location(&missing);
+        assert!(app.location_busy);
+        assert!(
+            matches!(app.location_channel.lock().as_ref(), Some((_, Err(message))) if message == "in flight")
+        );
+
+        app.poll_location();
+        assert!(!app.location_busy);
+        assert!(app.location_channel.lock().is_none());
+        assert!(app
+            .sysopt_status
+            .as_deref()
+            .is_some_and(|status| status.starts_with('⚠') && status.contains("in flight")));
+        assert!(app.process_status.is_none());
+    }
+
+    #[test]
+    fn open_process_location_tracks_pending_request_until_polled() {
+        let mut app = idle_app();
+        app.current_page = Page::Process;
+        let missing = std::env::temp_dir().join(format!(
+            "game-accelerator-missing-location-{}.exe",
+            std::process::id()
+        ));
+        app.open_process_location(&missing);
+        assert!(app.location_busy);
+        for _ in 0..200 {
+            app.poll_location();
+            if !app.location_busy {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.location_busy);
+        assert!(app
+            .process_status
+            .as_deref()
+            .is_some_and(|status| status.starts_with('⚠')));
+        assert!(app.sysopt_status.is_none());
+    }
+
+    #[test]
+    fn sync_flags_bumps_lists_version_and_matches_normalized_paths() {
+        let mut app = idle_app();
+        let before = app.config_lists_version;
+        app.config.whitelist = [r#" "C:\Browser\CHROME.EXE" "#.to_string()]
+            .into_iter()
+            .collect();
+        app.config.blacklist = ["/apps/Chrome.exe".to_string()].into_iter().collect();
+        app.process_list = vec![process("chrome.exe", 1), process("notepad.exe", 2)];
+        app.sync_process_list_flags();
+        assert_eq!(app.config_lists_version, before.wrapping_add(1));
+        assert!(app.process_list[0].is_whitelisted);
+        assert!(app.process_list[0].is_blacklisted);
+        assert!(!app.process_list[1].is_whitelisted);
+        assert!(!app.process_list[1].is_blacklisted);
     }
 
     #[test]

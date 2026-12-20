@@ -7,6 +7,14 @@ use crate::core::process_manager::{
 
 pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     let p = theme::current(ui.ctx());
+    if app.config_load_failed {
+        widgets::notice(
+            ui,
+            "⚠ 原 config.toml 读取或解析失败，原文件已保留。点击「保存设置」或「恢复默认」会先备份原文件再写入新配置。",
+            p.warning,
+        );
+        ui.add_space(8.0);
+    }
     // Keep save controls visible while the preference cards scroll.
     let footer_height = 58.0
         + app.settings_status.as_ref().map_or(0.0, |message| {
@@ -67,7 +75,12 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                         let had_background_cleanup = app.config.kill_background_processes;
                         app.config.select_competitive_game(preset.exe_name);
                         app.save_config();
-                        if had_background_cleanup {
+                        if had_background_cleanup
+                            && app
+                                .settings_status
+                                .as_deref()
+                                .is_some_and(|status| status.starts_with('✓'))
+                        {
                             app.settings_status = Some(
                                 "提示：竞技预设默认关闭后台进程清理，以保护游戏与反作弊进程。"
                                     .to_string(),
@@ -215,13 +228,21 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     ui.add_space(12.0);
     ui.horizontal_wrapped(|ui| {
         if ui.add(theme::primary_button(ui, "保存设置")).clicked() {
-            app.save_config();
+            if app.config_load_failed {
+                app.overwrite_config_with_backup();
+            } else {
+                app.save_config();
+            }
         }
         if ui.add(theme::secondary_button(ui, "恢复默认")).clicked() {
             app.config = crate::config::AppConfig::default();
             theme::apply(ui.ctx(), app.config.ui_theme);
             app.sync_process_list_flags();
-            app.save_config();
+            if app.config_load_failed {
+                app.overwrite_config_with_backup();
+            } else {
+                app.save_config();
+            }
         }
     });
 

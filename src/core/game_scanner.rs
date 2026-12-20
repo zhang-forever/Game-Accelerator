@@ -133,12 +133,17 @@ const EXCLUDED_EXE_KEYWORDS: &[&str] = &[
     "sguard",
     "tenprotect",
     "tensafe",
-    "ace-",
+    "ace-service",
+    "ace-guard",
+    "ace-tray",
+    "ace-base",
+    "ace-drv",
+    "ace-helper",
     "vgc",
     "vgtray",
 ];
 
-/// Scan the standard library roots on local drives `C:` through `H:`.
+/// Scan the standard library roots on local drives `C:` through `Z:`.
 /// Missing or unreadable drives and folders are skipped silently.
 pub fn scan_local_games() -> Vec<DetectedGame> {
     scan_roots(&standard_roots(), MAX_SCAN_DEPTH)
@@ -146,7 +151,7 @@ pub fn scan_local_games() -> Vec<DetectedGame> {
 
 fn standard_roots() -> Vec<(PathBuf, &'static str)> {
     let mut roots = Vec::new();
-    for letter in ['C', 'D', 'E', 'F', 'G', 'H'] {
+    for letter in 'C'..='Z' {
         let drive = format!("{letter}:\\");
         let drive_path = Path::new(&drive);
         if !drive_path.is_dir() {
@@ -523,6 +528,25 @@ mod tests {
             .iter()
             .position(|game| !game.is_competitive)
             .unwrap_or(games.len())
+    }
+
+    #[test]
+    fn anti_cheat_keywords_do_not_hide_unrelated_game_executables() {
+        assert!(is_excluded_exe("ACE-Service64.exe"));
+        assert!(!is_excluded_exe("Space-Shooter.exe"));
+        assert!(!is_excluded_exe("Palace-Quest.exe"));
+        assert!(!is_excluded_exe("Surface-Demo.exe"));
+
+        let temp = temp_root("ace-keyword");
+        let root = temp.join("Steam").join("steamapps").join("common");
+        let game_dir = root.join("Space Shooter");
+        write_sized(&game_dir.join("Space-Shooter.exe"), 2 * 1024 * 1024);
+        write_sized(&game_dir.join("ACE-Service64.exe"), 3 * 1024 * 1024);
+
+        let games = scan_roots(&[(root, "Steam")], MAX_SCAN_DEPTH);
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].exe_name, "Space-Shooter.exe");
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

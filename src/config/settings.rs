@@ -97,6 +97,18 @@ impl AppConfig {
         self.save_to(&Self::config_path())
     }
 
+    /// Save the configuration after preserving an existing file as a sibling
+    /// backup. Returns the backup path when the previous file was copied.
+    pub fn save_with_backup(&self) -> Result<Option<PathBuf>, String> {
+        self.save_with_backup_to(&Self::config_path())
+    }
+
+    fn save_with_backup_to(&self, path: &Path) -> Result<Option<PathBuf>, String> {
+        let backup = copy_to_new_backup(path)?;
+        self.save_to(path)?;
+        Ok(backup)
+    }
+
     fn load_from(path: &Path) -> Result<Self, String> {
         match std::fs::read_to_string(path) {
             Ok(content) => {
@@ -145,6 +157,67 @@ impl AppConfig {
         self.clean_memory = false;
         self.set_high_priority = false;
     }
+}
+
+/// Copy `path` to the first unused sibling `.bak` name so earlier backups
+/// are never overwritten. A missing source file yields `Ok(None)`.
+fn copy_to_new_backup(path: &Path) -> Result<Option<PathBuf>, String> {
+    const MAX_BACKUP_ATTEMPTS: u32 = 1_000;
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("无法备份配置文件（{}）：路径缺少文件名", path.display()))?;
+    let mut source = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "无法读取原配置文件（{}）：{}",
+                path.display(),
+                error
+            ))
+        }
+    };
+    for attempt in 0..MAX_BACKUP_ATTEMPTS {
+        let mut backup_name = name.to_os_string();
+        backup_name.push(".bak");
+        if attempt > 0 {
+            backup_name.push(format!(".{attempt}"));
+        }
+        let backup_path = path.with_file_name(backup_name);
+        let mut destination = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup_path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "无法创建配置备份（{}）：{}",
+                    backup_path.display(),
+                    error
+                ))
+            }
+        };
+        let copied =
+            std::io::copy(&mut source, &mut destination).and_then(|_| destination.sync_all());
+        if let Err(error) = copied {
+            // Close the destination handle before unlinking; Windows refuses to
+            // delete a file that is still open in this process.
+            drop(destination);
+            let _ = std::fs::remove_file(&backup_path);
+            return Err(format!(
+                "无法写入配置备份（{}）：{}",
+                backup_path.display(),
+                error
+            ));
+        }
+        return Ok(Some(backup_path));
+    }
+    Err(format!(
+        "无法创建配置备份（{}）：备份文件名已用尽",
+        path.display()
+    ))
 }
 
 /// Keep the previous config intact until the complete new file is flushed.
@@ -374,6 +447,36 @@ mod tests {
         let config = AppConfig::load_from(&path).unwrap();
         assert!(config.gpu_game_exe_path.is_none());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn save_with_backup_preserves_malformed_config_and_existing_backups() {
+        let directory = temp_directory("backup-malformed");
+        let path = directory.join("config.toml");
+        let malformed = "this is not toml";
+        std::fs::write(&path, malformed).unwrap();
+        let existing_backup = directory.join("config.toml.bak");
+        std::fs::write(&existing_backup, "older backup").unwrap();
+
+        let mut config = AppConfig::default();
+        config.select_competitive_game("League of Legends.exe");
+        let backup = config.save_with_backup_to(&path).unwrap().unwrap();
+        assert_eq!(backup, directory.join("config.toml.bak.1"));
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), malformed);
+        assert_eq!(
+            std::fs::read_to_string(&existing_backup).unwrap(),
+            "older backup"
+        );
+        assert_eq!(AppConfig::load_from(&path).unwrap(), config);
+        assert!(AppConfig::load_from(&backup).is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+
+        let fresh_directory = temp_directory("backup-fresh");
+        let fresh_path = fresh_directory.join("config.toml");
+        assert!(config.save_with_backup_to(&fresh_path).unwrap().is_none());
+        assert_eq!(AppConfig::load_from(&fresh_path).unwrap(), config);
+        assert_eq!(std::fs::read_dir(&fresh_directory).unwrap().count(), 1);
+        std::fs::remove_dir_all(fresh_directory).unwrap();
     }
 
     #[test]

@@ -103,6 +103,29 @@ const FAST_INTERVAL: Duration = Duration::from_millis(500);
 const GPU_INTERVAL: Duration = Duration::from_secs(2);
 const FLAGS_INTERVAL: Duration = Duration::from_secs(15);
 
+/// Sum disk usage only for processes present in the previous refresh. A newly
+/// seen process reports lifetime counters on its first refresh, so its first
+/// sample primes the baseline instead of being counted as an interval spike.
+fn sum_known_disk_deltas(
+    samples: impl IntoIterator<Item = (sysinfo::Pid, u64, u64, u64)>,
+    previous_pids: &mut HashSet<(sysinfo::Pid, u64)>,
+    primed: bool,
+) -> (u64, u64) {
+    let mut next_pids = HashSet::new();
+    let mut read_bytes = 0u64;
+    let mut written_bytes = 0u64;
+    for (pid, start_time, read, written) in samples {
+        let process = (pid, start_time);
+        if primed && previous_pids.contains(&process) {
+            read_bytes = read_bytes.saturating_add(read);
+            written_bytes = written_bytes.saturating_add(written);
+        }
+        next_pids.insert(process);
+    }
+    *previous_pids = next_pids;
+    (read_bytes, written_bytes)
+}
+
 /// One long-lived worker per source bounds in-flight queries. Slow samples are
 /// collected without the shared lock, then publish only their owned fields.
 fn run_worker(
@@ -138,6 +161,7 @@ pub fn run_monitor(stats: Arc<Mutex<SystemStats>>, control: Arc<MonitorControl>)
             let mut sys = System::new();
             let mut last_disk = Instant::now();
             let mut disk_primed = false;
+            let mut previous_pids = HashSet::new();
             run_worker(
                 &stats,
                 &control,
@@ -149,13 +173,19 @@ pub fn run_monitor(stats: Arc<Mutex<SystemStats>>, control: Arc<MonitorControl>)
                         ProcessRefreshKind::new().with_disk_usage(),
                     );
                     let now = Instant::now();
-                    let mut read_bytes = 0u64;
-                    let mut written_bytes = 0u64;
-                    for process in sys.processes().values() {
-                        let usage = process.disk_usage();
-                        read_bytes = read_bytes.saturating_add(usage.read_bytes);
-                        written_bytes = written_bytes.saturating_add(usage.written_bytes);
-                    }
+                    let (read_bytes, written_bytes) = sum_known_disk_deltas(
+                        sys.processes().iter().map(|(pid, process)| {
+                            let usage = process.disk_usage();
+                            (
+                                *pid,
+                                process.start_time(),
+                                usage.read_bytes,
+                                usage.written_bytes,
+                            )
+                        }),
+                        &mut previous_pids,
+                        disk_primed,
+                    );
                     // The first refresh reports lifetime counters; skip that
                     // baseline so startup activity is not shown as a spike.
                     let (disk_read_mb_s, disk_write_mb_s) = if disk_primed {
@@ -404,6 +434,107 @@ mod tests {
     }
 
     #[test]
+    fn disk_deltas_skip_first_sighting_of_new_processes() {
+        let mut previous = HashSet::new();
+        let existing = sysinfo::Pid::from_u32(10);
+        let spawned = sysinfo::Pid::from_u32(20);
+        let existing_start = 1_000;
+
+        // The unprimed tick only records the baseline.
+        assert_eq!(
+            sum_known_disk_deltas(
+                [(existing, existing_start, 5_000, 1_000)],
+                &mut previous,
+                false
+            ),
+            (0, 0)
+        );
+        assert_eq!(previous, HashSet::from([(existing, existing_start)]));
+
+        // Steady processes are summed; a newly spawned PID is skipped once.
+        assert_eq!(
+            sum_known_disk_deltas(
+                [
+                    (existing, existing_start, 300, 100),
+                    (spawned, 2_000, 9_000_000, 4_000_000),
+                ],
+                &mut previous,
+                true,
+            ),
+            (300, 100)
+        );
+        assert_eq!(
+            previous,
+            HashSet::from([(existing, existing_start), (spawned, 2_000)])
+        );
+
+        // The new PID contributes on its next tick.
+        assert_eq!(
+            sum_known_disk_deltas(
+                [
+                    (existing, existing_start, 50, 25),
+                    (spawned, 2_000, 200, 150),
+                ],
+                &mut previous,
+                true
+            ),
+            (250, 175)
+        );
+
+        // A recycled PID with a different start time is treated as a new process.
+        assert_eq!(
+            sum_known_disk_deltas(
+                [
+                    (existing, existing_start, 10, 10),
+                    (spawned, 3_000, 8_000_000, 7_000_000),
+                ],
+                &mut previous,
+                true
+            ),
+            (10, 10)
+        );
+        assert_eq!(
+            previous,
+            HashSet::from([(existing, existing_start), (spawned, 3_000)])
+        );
+        assert_eq!(
+            sum_known_disk_deltas([(spawned, 3_000, 200, 150)], &mut previous, true),
+            (200, 150)
+        );
+
+        // An exited PID leaves the baseline and is treated as new if reused.
+        assert_eq!(
+            sum_known_disk_deltas([(spawned, 3_000, 200, 150)], &mut previous, true),
+            (200, 150)
+        );
+        assert_eq!(previous, HashSet::from([(spawned, 3_000)]));
+        assert_eq!(
+            sum_known_disk_deltas(
+                [(existing, existing_start, 9_000, 9_000)],
+                &mut previous,
+                true
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            sum_known_disk_deltas(
+                [
+                    (existing, existing_start, u64::MAX, 1),
+                    (existing, existing_start, 1, 1),
+                ],
+                &mut previous,
+                true
+            ),
+            (u64::MAX, 2)
+        );
+        assert_eq!(
+            sum_known_disk_deltas(Vec::new(), &mut previous, true),
+            (0, 0)
+        );
+        assert!(previous.is_empty());
+    }
+
+    #[test]
     fn minimal_disk_refresh_keeps_process_names() {
         let mut sys = System::new();
         sys.refresh_processes_specifics(
@@ -416,6 +547,7 @@ mod tests {
             .process(pid)
             .expect("current process must be present in the process list");
         assert!(!current.name().is_empty());
+        assert!(current.start_time() > 0);
         let current_name = std::env::current_exe()
             .expect("current executable path")
             .file_name()

@@ -30,7 +30,7 @@ impl Arguments {
                         .ok_or_else(|| "--window-size 缺少宽x高".to_string())?;
                     let text = value.to_string_lossy();
                     let (width, height) = text
-                        .split_once('x')
+                        .split_once(['x', 'X'])
                         .ok_or_else(|| "窗口尺寸格式应为 1080x720".to_string())?;
                     let width: u32 = width.parse().map_err(|_| "窗口宽度无效".to_string())?;
                     let height: u32 = height.parse().map_err(|_| "窗口高度无效".to_string())?;
@@ -51,7 +51,8 @@ impl Arguments {
             let value = args
                 .next()
                 .ok_or_else(|| format!("{} 缺少路径", argument.to_string_lossy()))?;
-            if value.is_empty() || value.to_string_lossy().starts_with("--") {
+            let text = value.to_string_lossy();
+            if text.is_empty() || text.as_ref() == "-h" || text.starts_with("--") {
                 return Err(format!("{} 需要有效路径", argument.to_string_lossy()));
             }
             *field = Some(PathBuf::from(value));
@@ -155,5 +156,18 @@ mod tests {
         assert!(
             Arguments::parse(["--diagnose", "a", "--smoke-test", "b"].map(OsString::from)).is_err()
         );
+    }
+
+    #[test]
+    fn window_size_accepts_uppercase_separator() {
+        let options = Arguments::parse(["--window-size", "1080X720"].map(OsString::from)).unwrap();
+        assert_eq!(options.window_size, Some([1080, 720]));
+    }
+
+    #[test]
+    fn help_flag_is_rejected_as_path_argument() {
+        for option in ["--config-dir", "--diagnose", "--smoke-test"] {
+            assert!(Arguments::parse([option, "-h"].map(OsString::from)).is_err());
+        }
     }
 }

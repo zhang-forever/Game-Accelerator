@@ -427,8 +427,8 @@ pub fn set_startup_enabled(item: &StartupItem, enable: bool) -> Result<String, S
     {
         use windows_sys::Win32::Foundation::ERROR_SUCCESS;
         use windows_sys::Win32::System::Registry::{
-            RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE,
-            REG_BINARY,
+            RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+            KEY_WOW64_64KEY, KEY_WRITE, REG_BINARY,
         };
 
         const REG_OPTION_NON_VOLATILE: u32 = 0;
@@ -436,6 +436,11 @@ pub fn set_startup_enabled(item: &StartupItem, enable: bool) -> Result<String, S
         let root: RegistryKey = match item.scope {
             StartupScope::CurrentUser => HKEY_CURRENT_USER,
             StartupScope::LocalMachine => HKEY_LOCAL_MACHINE,
+        };
+        let access = if root == HKEY_LOCAL_MACHINE {
+            KEY_WRITE | KEY_WOW64_64KEY
+        } else {
+            KEY_WRITE
         };
         let subkey = if item.registry_view_wow64 {
             r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32"
@@ -455,7 +460,7 @@ pub fn set_startup_enabled(item: &StartupItem, enable: bool) -> Result<String, S
                 0,
                 std::ptr::null(),
                 REG_OPTION_NON_VOLATILE,
-                KEY_WRITE,
+                access,
                 std::ptr::null(),
                 &mut key,
                 &mut disposition,

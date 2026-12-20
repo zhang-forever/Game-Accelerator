@@ -1,4 +1,4 @@
-use crate::core::{command, win_encoding};
+use crate::core::command;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -82,36 +82,221 @@ pub fn validate_game_exe_path(game_exe: &str) -> Result<PathBuf, String> {
 }
 
 pub fn force_discrete_gpu_for_game(game_exe: &str) -> Result<String, String> {
-    let executable = validate_game_exe_path(game_exe)?;
-    let executable = executable
-        .to_str()
-        .ok_or_else(|| "游戏路径无法编码".to_string())?;
-    let output = command::run_hidden(
-        "reg",
-        &[
-            "add",
-            r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences",
-            "/v",
-            executable,
-            "/t",
-            "REG_SZ",
-            "/d",
-            "GpuPreference=2;",
-            "/f",
-        ],
-    )?;
-    if output.status.success() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{
+            RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
+            REG_SZ,
+        };
+
+        const REG_OPTION_NON_VOLATILE: u32 = 0;
+        const PREFS_SUBKEY: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
+
+        let executable = validate_game_exe_path(game_exe)?;
+        let executable = executable
+            .to_str()
+            .ok_or_else(|| "游戏路径无法编码".to_string())?;
+        let subkey: Vec<u16> = PREFS_SUBKEY
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut key: windows_sys::Win32::System::Registry::HKEY = std::ptr::null_mut();
+        let mut disposition = 0u32;
+        // SAFETY: `subkey` is NUL-terminated UTF-16 and outlives the call,
+        // optional pointers are null, and `key` is a valid out-pointer that is
+        // closed by `RegKeyGuard` on every exit path.
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut key,
+                &mut disposition,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(format!(
+                "无法打开 GPU 首选项注册表项：{}",
+                std::io::Error::from_raw_os_error(status as i32)
+            ));
+        }
+        let key = RegKeyGuard(key);
+        let name: Vec<u16> = executable
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let existing = read_reg_string_value(key.0, &name)?;
+        let merged = merge_high_perf_preference(existing.as_deref());
+        let data: Vec<u16> = merged.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `key.0` is an open key with set access, `name` is
+        // NUL-terminated UTF-16, and `data` is a readable UTF-16 buffer passed
+        // with its exact byte length as a REG_SZ payload.
+        let status = unsafe {
+            RegSetValueExW(
+                key.0,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                data.as_ptr().cast::<u8>(),
+                (data.len() * 2) as u32,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(format!(
+                "设置游戏 GPU 首选项失败：{}",
+                std::io::Error::from_raw_os_error(status as i32)
+            ));
+        }
         Ok(format!(
             "已设置「{executable}」优先使用高性能 GPU，重新启动游戏后使用"
         ))
-    } else {
-        let detail = if output.stderr.is_empty() {
-            &output.stdout
-        } else {
-            &output.stderr
-        };
-        Err(win_encoding::friendly_error("设置游戏 GPU 首选项", detail))
     }
+    #[cfg(not(windows))]
+    {
+        let _ = game_exe;
+        Err("仅支持 Windows".to_string())
+    }
+}
+
+/// Preserve unrelated preference tokens from an existing `REG_SZ` value while
+/// forcing `GpuPreference=2` in place (or appending it when absent).
+#[cfg(any(windows, test))]
+fn merge_high_perf_preference(existing: Option<&str>) -> String {
+    const PREFERENCE_TOKEN: &str = "GpuPreference=2";
+
+    let mut tokens = Vec::new();
+    let mut replaced = false;
+    if let Some(existing) = existing {
+        for segment in existing.split(';') {
+            let token = segment.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+            if token.is_empty() {
+                continue;
+            }
+            let is_gpu_preference = token
+                .split_once('=')
+                .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("gpupreference"));
+            if is_gpu_preference {
+                if !replaced {
+                    tokens.push(PREFERENCE_TOKEN);
+                    replaced = true;
+                }
+            } else {
+                tokens.push(token);
+            }
+        }
+    }
+    if !replaced {
+        tokens.push(PREFERENCE_TOKEN);
+    }
+    let mut merged = tokens.join(";");
+    merged.push(';');
+    merged
+}
+
+/// Read an existing `REG_SZ` value for `name`. Absent values return `Ok(None)`.
+/// Other value types, oversized payloads, and unexpected errors are reported
+/// instead of being overwritten silently.
+#[cfg(windows)]
+fn read_reg_string_value(
+    key: windows_sys::Win32::System::Registry::HKEY,
+    name: &[u16],
+) -> Result<Option<String>, String> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{RegQueryValueExW, REG_SZ};
+
+    let mut value_type = 0u32;
+    let mut required_bytes = 0u32;
+    // SAFETY: `key` is an open key with query access, `name` is NUL-terminated
+    // UTF-16, and the null data pointer requests only type and byte length.
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null(),
+            &mut value_type,
+            std::ptr::null_mut(),
+            &mut required_bytes,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != ERROR_SUCCESS {
+        return Err(format!(
+            "读取现有 GPU 首选项失败：{}",
+            std::io::Error::from_raw_os_error(status as i32)
+        ));
+    }
+    if value_type != REG_SZ {
+        return Err(format!(
+            "现有 GPU 首选项不是字符串类型（类型 {}），已停止覆盖",
+            value_type
+        ));
+    }
+    if !required_bytes.is_multiple_of(2) {
+        return Err(format!(
+            "现有 GPU 首选项字符串长度无效（{} 字节），已停止覆盖",
+            required_bytes
+        ));
+    }
+    if required_bytes as usize > MAX_VALUE_DATA_BYTES {
+        return Err("现有 GPU 首选项内容过长，已停止覆盖".to_string());
+    }
+    if required_bytes == 0 {
+        return Ok(Some(String::new()));
+    }
+    let units = (required_bytes as usize).div_ceil(2);
+    let mut data = vec![0u16; units];
+    let mut written_bytes = required_bytes;
+    let mut value_type = 0u32;
+    // SAFETY: `data` is a writable buffer of `written_bytes` bytes, `key` is
+    // an open key with query access, `name` is NUL-terminated UTF-16, and the
+    // remaining out-pointers are valid.
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null(),
+            &mut value_type,
+            data.as_mut_ptr().cast::<u8>(),
+            &mut written_bytes,
+        )
+    };
+    if status == ERROR_MORE_DATA {
+        return Err(format!(
+            "读取现有 GPU 首选项失败：缓冲区不足（需要 {} 字节），已停止覆盖",
+            written_bytes
+        ));
+    }
+    if status != ERROR_SUCCESS {
+        return Err(format!(
+            "读取现有 GPU 首选项失败：{}",
+            std::io::Error::from_raw_os_error(status as i32)
+        ));
+    }
+    if value_type != REG_SZ {
+        return Err(format!(
+            "现有 GPU 首选项不是字符串类型（类型 {}），已停止覆盖",
+            value_type
+        ));
+    }
+    if !written_bytes.is_multiple_of(2) {
+        return Err(format!(
+            "读取现有 GPU 首选项失败：返回了无效的字符串长度（{} 字节）",
+            written_bytes
+        ));
+    }
+    let written = (written_bytes as usize / 2).min(data.len());
+    let len = data[..written]
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(written);
+    Ok(Some(String::from_utf16_lossy(&data[..len])))
 }
 
 /// Normalize a Windows graphics preference value name (a full executable
@@ -153,7 +338,7 @@ struct RegKeyGuard(windows_sys::Win32::System::Registry::HKEY);
 impl Drop for RegKeyGuard {
     fn drop(&mut self) {
         // SAFETY: the guard exclusively owns a live handle returned by
-        // `RegOpenKeyExW`, so it is closed exactly once here.
+        // `RegOpenKeyExW` or `RegCreateKeyExW`, so it is closed exactly once here.
         unsafe {
             windows_sys::Win32::System::Registry::RegCloseKey(self.0);
         }
@@ -212,13 +397,19 @@ fn read_reg_sz_value(
             )
         };
         if status == ERROR_MORE_DATA {
-            let needed_bytes = (written_bytes as usize).max(data.len() * 2);
-            if needed_bytes > MAX_VALUE_DATA_BYTES || units >= MAX_DATA_UNITS {
+            let required_bytes = written_bytes as usize;
+            if required_bytes > MAX_VALUE_DATA_BYTES || units >= MAX_DATA_UNITS {
                 return None;
             }
-            units = (needed_bytes.div_ceil(2) + 1)
-                .max(units * 2)
+            let next_units = required_bytes
+                .div_ceil(2)
+                .saturating_add(1)
+                .max(units.saturating_mul(2))
                 .min(MAX_DATA_UNITS);
+            if next_units <= units {
+                return None;
+            }
+            units = next_units;
             continue;
         }
         if status != ERROR_SUCCESS || data_type != REG_SZ {
@@ -278,12 +469,19 @@ pub fn read_high_perf_gpu_paths() -> HashSet<String> {
             )
         };
         if status == ERROR_MORE_DATA {
-            let required = (name_len as usize).max(name_units.saturating_mul(2));
+            let required = name_len as usize;
             if required > MAX_VALUE_NAME_UNITS || name_units >= MAX_VALUE_NAME_UNITS {
                 index += 1;
                 continue;
             }
-            name_units = required.min(MAX_VALUE_NAME_UNITS);
+            let next_units = required
+                .max(name_units.saturating_mul(2))
+                .min(MAX_VALUE_NAME_UNITS);
+            if next_units <= name_units {
+                index += 1;
+                continue;
+            }
+            name_units = next_units;
             continue;
         }
         if status != ERROR_SUCCESS {
@@ -422,5 +620,42 @@ mod tests {
         assert!(!is_high_perf_preference("GpuPreference=1;"));
         assert!(!is_high_perf_preference("GpuPreference=0;"));
         assert!(!is_high_perf_preference(""));
+    }
+
+    #[test]
+    fn merged_high_perf_preference_preserves_unrelated_tokens() {
+        assert_eq!(merge_high_perf_preference(None), "GpuPreference=2;");
+        assert_eq!(merge_high_perf_preference(Some("")), "GpuPreference=2;");
+        assert_eq!(merge_high_perf_preference(Some("   ")), "GpuPreference=2;");
+        assert_eq!(
+            merge_high_perf_preference(Some("GpuPreference=1;")),
+            "GpuPreference=2;"
+        );
+        assert_eq!(
+            merge_high_perf_preference(Some(
+                "AutoHDR=1; GpuPreference=0; SwapEffectUpgradeEnable=1;"
+            )),
+            "AutoHDR=1;GpuPreference=2;SwapEffectUpgradeEnable=1;"
+        );
+        assert_eq!(
+            merge_high_perf_preference(Some("AutoHDR=1;")),
+            "AutoHDR=1;GpuPreference=2;"
+        );
+        assert_eq!(
+            merge_high_perf_preference(Some("GpuPreference=2;")),
+            "GpuPreference=2;"
+        );
+        assert_eq!(
+            merge_high_perf_preference(Some("GpuPreference=1;AutoHDR=1;gpupreference=0;")),
+            "GpuPreference=2;AutoHDR=1;"
+        );
+        assert_eq!(
+            merge_high_perf_preference(Some("GpuPreference=1\0")),
+            "GpuPreference=2;"
+        );
+        assert_eq!(
+            merge_high_perf_preference(Some("AutoHDR=1;\0")),
+            "AutoHDR=1;GpuPreference=2;"
+        );
     }
 }

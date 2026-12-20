@@ -1,10 +1,10 @@
 # Game Accelerator · 游戏加速器
 
-Windows 10/11 本机资源与游戏设置管理工具，使用 Rust 和 egui。当前本地源码版本为 **1.3.0**，提供无畏契约、英雄联盟、穿越火线、逆战：未来四款竞技游戏预设。
+Windows 10/11 本机资源与游戏设置管理工具，使用 Rust 和 egui。当前本地源码版本为 **1.3.1**，提供无畏契约、英雄联盟、穿越火线、逆战：未来四款竞技游戏预设。
 
 [English](README.en.md) · [GitHub Releases](https://github.com/zhang-forever/Game-Accelerator/releases) · [MIT](LICENSE)
 
-1.3.0 默认使用 Ant Design 浅色主题，顶部栏可实时切换 Ant Design、shadcn、Linear、GitHub 四套主题。「性能概览」首页集中显示游戏预设、会话入口和等宽资源卡，遥测区域提供实时曲线、磁盘与网络、线程负载页签；「进程管理」提供分类概览、进程树与进程列表三种视图，显示磁盘 I/O 并可在资源管理器中定位程序文件；「系统优化」提供系统设置与可随时恢复的开机启动项管理；「偏好设置」的保存与恢复默认按钮固定在底部。默认窗口为 1080×720，最小支持 880×560，页面内容可滚动查看。
+1.3.1 默认使用 Ant Design 浅色主题，顶部栏可实时切换 Ant Design、shadcn、Linear、GitHub 四套主题。「性能概览」首页集中显示游戏预设、会话入口和等宽资源卡，遥测区域提供实时曲线、磁盘与网络、线程负载页签；「进程管理」提供分类概览、进程树与进程列表三种视图，显示磁盘 I/O 并可在资源管理器中定位程序文件；「系统优化」提供系统设置与可随时恢复的开机启动项管理；「偏好设置」的保存与恢复默认按钮固定在底部。默认窗口为 1080×720，最小支持 880×560，页面内容可滚动查看。
 
 ![Game Accelerator 性能概览](docs/screenshot.png)
 
@@ -26,7 +26,7 @@ Windows 10/11 本机资源与游戏设置管理工具，使用 Rust 和 egui。�
 3. 在「性能概览」首页或「偏好设置」中选择游戏预设，先保留默认开关。点击「启动加速」，游戏期间保持软件运行。
 4. 游戏结束后点击「停止并恢复原设置」或正常关闭软件，恢复本次会话修改前的电源计划和 Windows 游戏模式。查看状态提示确认操作结果。
 
-本地源码可构建 1.3.0 的便携 ZIP 和 Windows MSI 安装包，GitHub 下载文件与版本以 Releases 的实际附件为准。旧版 v1.0.0 的 EXE 不包含本文的会话恢复和默认行为。
+本地源码可构建 1.3.1 的便携 ZIP 和 Windows MSI 安装包，GitHub 下载文件与版本以 Releases 的实际附件为准。旧版 v1.0.0 的 EXE 不包含本文的会话恢复和默认行为。
 
 ## 默认行为与恢复范围
 
@@ -79,8 +79,8 @@ dist/
 │   ├── Diagnostics.cmd
 │   ├── 使用说明.txt
 │   └── SHA256SUMS.txt
-├── GameAccelerator-1.3.0-windows-x64.zip
-└── GameAccelerator-1.3.0-windows-x64.zip.sha256
+├── GameAccelerator-1.3.1-windows-x64.zip
+└── GameAccelerator-1.3.1-windows-x64.zip.sha256
 ```
 
 打包不会清空已有目录；便携包仅包含上述分发文件，不打包使用时生成的 `data` 配置或诊断报告。可用 `Get-FileHash -Algorithm SHA256` 核对 ZIP 与 EXE 的校验值。
@@ -104,8 +104,8 @@ wix extension add -g WixToolset.UI.wixext/5.0.2
 
 ```text
 dist/
-├── GameAccelerator-1.3.0-windows-x64.msi
-└── GameAccelerator-1.3.0-windows-x64.msi.sha256
+├── GameAccelerator-1.3.1-windows-x64.msi
+└── GameAccelerator-1.3.1-windows-x64.msi.sha256
 ```
 
 MSI 为按用户安装（per-user），安装向导可选择任意可写目录，默认位于 `%LOCALAPPDATA%\Programs\Game Accelerator`；创建开始菜单与桌面快捷方式，无需管理员权限，升级时按固定 UpgradeCode 自动替换旧版本。安装包定义位于 `wix/main.wxs`，许可证文本位于 `wix/License.rtf`。

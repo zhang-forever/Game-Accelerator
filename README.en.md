@@ -1,10 +1,10 @@
 # Game Accelerator
 
-A Windows 10/11 tool for managing local resources and game settings, built with Rust and egui. The current local source version is **1.3.0**, with four competitive game presets: VALORANT, League of Legends, CrossFire, and NZM Future.
+A Windows 10/11 tool for managing local resources and game settings, built with Rust and egui. The current local source version is **1.3.1**, with four competitive game presets: VALORANT, League of Legends, CrossFire, and NZM Future.
 
 [简体中文](README.md) · [GitHub Releases](https://github.com/zhang-forever/Game-Accelerator/releases) · [MIT](LICENSE)
 
-Version 1.3.0 defaults to the Ant Design light theme, and the top bar switches live between Ant Design, shadcn, Linear, and GitHub themes. Performance Overview brings game presets, session controls, and resource cards of equal width together, with telemetry tabs for live curves, Disk and Network, and thread load. Process Management offers three views: Categories, Process Tree, and Process List, including Disk I/O and opening a process's file location in Explorer. System Optimization includes system settings and a reversible Startup Apps manager. The Save and Restore Defaults buttons stay at the bottom of Preferences. The default window is 1080×720, with a minimum size of 880×560 and scrollable page content.
+Version 1.3.1 defaults to the Ant Design light theme, and the top bar switches live between Ant Design, shadcn, Linear, and GitHub themes. Performance Overview brings game presets, session controls, and resource cards of equal width together, with telemetry tabs for live curves, Disk and Network, and thread load. Process Management offers three views: Categories, Process Tree, and Process List, including Disk I/O and opening a process's file location in Explorer. System Optimization includes system settings and a reversible Startup Apps manager. The Save and Restore Defaults buttons stay at the bottom of Preferences. The default window is 1080×720, with a minimum size of 880×560 and scrollable page content.
 
 ![Game Accelerator Performance Overview](docs/screenshot.png)
 
@@ -26,7 +26,7 @@ To run from this repository:
 3. Choose a game preset in “性能概览” (Performance Overview) or “偏好设置” (Preferences) and keep the default options for the first trial. Click “启动加速” (Start Boost) and keep the app running during your game.
 4. Click “停止并恢复原设置” (Stop and Restore Original Settings) or close the app normally after playing to restore the power plan and Windows Game Mode settings that were active before the session. Check the status messages for the result.
 
-The local source can build both a 1.3.0 portable ZIP and a Windows MSI installer. For GitHub downloads, check the versions and attachments listed on Releases. The older v1.0.0 EXE does not include the session restoration and defaults described here.
+The local source can build both a 1.3.1 portable ZIP and a Windows MSI installer. For GitHub downloads, check the versions and attachments listed on Releases. The older v1.0.0 EXE does not include the session restoration and defaults described here.
 
 ## Defaults and restoration
 
@@ -79,8 +79,8 @@ dist/
 │   ├── Diagnostics.cmd
 │   ├── 使用说明.txt
 │   └── SHA256SUMS.txt
-├── GameAccelerator-1.3.0-windows-x64.zip
-└── GameAccelerator-1.3.0-windows-x64.zip.sha256
+├── GameAccelerator-1.3.1-windows-x64.zip
+└── GameAccelerator-1.3.1-windows-x64.zip.sha256
 ```
 
 Packaging preserves existing directories. The ZIP includes only the distribution files above and excludes runtime `data`, configuration, and diagnostic reports. Use `Get-FileHash -Algorithm SHA256` to compare ZIP and EXE hashes with the supplied checksum files.
@@ -104,8 +104,8 @@ Default outputs:
 
 ```text
 dist/
-├── GameAccelerator-1.3.0-windows-x64.msi
-└── GameAccelerator-1.3.0-windows-x64.msi.sha256
+├── GameAccelerator-1.3.1-windows-x64.msi
+└── GameAccelerator-1.3.1-windows-x64.msi.sha256
 ```
 
 The MSI installs per user: the wizard accepts any writable directory and defaults to `%LOCALAPPDATA%\Programs\Game Accelerator`. It creates Start Menu and Desktop shortcuts, requires no administrator privileges, and replaces older versions through a fixed UpgradeCode. The installer definition lives in `wix/main.wxs` and the license text in `wix/License.rtf`.

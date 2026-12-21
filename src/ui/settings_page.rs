@@ -112,7 +112,7 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                 ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new(
-                        "预设选择后自动保存。保留游戏、反作弊、语音和同步进程，不裁剪内存或提升优先级。",
+                        "预设选择后自动保存。保留游戏、反作弊、语音和同步进程，不裁剪内存；优先级提升需手动开启。",
                     )
                     .size(12.0)
                     .color(p.text_secondary),
@@ -152,6 +152,13 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     &mut app.config.kill_background_processes,
                     "关闭后台进程",
                     "仅处理明确加入清理名单的程序。关闭前请保存工作，默认不启用。",
+                );
+                row_separator(ui);
+                changed |= config_row(
+                    ui,
+                    &mut app.config.set_high_priority,
+                    "提升目标游戏优先级",
+                    "仅将当前目标游戏的运行进程设为高于正常优先级；在游戏运行时开始加速生效，停止或退出时恢复。",
                 );
                 if changed {
                     app.save_config();

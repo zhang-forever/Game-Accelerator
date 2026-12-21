@@ -1,8 +1,9 @@
 use crate::core::{disk_optimizer, game_mode, gpu_manager, power_manager};
+use crate::monitor::{counters, gpu_adapters};
 use parking_lot::{Condvar, Mutex};
 use serde::Serialize;
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sysinfo::{ProcessRefreshKind, System};
@@ -18,6 +19,12 @@ pub struct SystemStats {
     pub cpu_name: String,
     pub cpu_cores: usize,
     pub cpu_threads: usize,
+    /// Live CPU frequency in MHz from Windows performance counters.
+    pub cpu_frequency_mhz: Option<f32>,
+    /// CPU package power in watts from Windows Energy Meter.
+    pub cpu_power_w: Option<f32>,
+    /// Hottest valid ACPI thermal-zone temperature in Celsius.
+    pub cpu_temperature_c: Option<f32>,
     pub ram_used_gb: f64,
     pub ram_total_gb: f64,
     pub ram_usage_percent: f32,
@@ -28,6 +35,8 @@ pub struct SystemStats {
     pub gpu_mem_used_mb: u64,
     pub gpu_mem_total_mb: u64,
     pub gpu_available: bool,
+    /// Whether a GPU adapter was identified even without live usage readings.
+    pub gpu_detected: bool,
     pub process_count: usize,
     pub flags_ready: bool,
     pub power_high_perf: Option<bool>,
@@ -58,13 +67,15 @@ pub struct SystemStats {
     pub net_history: VecDeque<f32>,
     /// Lowercased executable names sampled with the slower GPU refresh.
     #[serde(skip)]
-    pub running_process_names: HashSet<String>,
+    pub running_process_names: Arc<HashSet<String>>,
 }
 
 #[derive(Default)]
 pub struct MonitorControl {
     stopped: AtomicBool,
     refresh: AtomicBool,
+    reduced: AtomicBool,
+    schedule_epoch: AtomicU64,
     wake_lock: Mutex<()>,
     wake: Condvar,
 }
@@ -80,14 +91,39 @@ impl MonitorControl {
         self.refresh.store(true, Ordering::Relaxed);
         self.wake.notify_all();
     }
+    pub fn set_reduced(&self, reduced: bool) {
+        if self.reduced.load(Ordering::Relaxed) == reduced {
+            return;
+        }
+        let _guard = self.wake_lock.lock();
+        if self.reduced.load(Ordering::Relaxed) == reduced {
+            return;
+        }
+        self.reduced.store(reduced, Ordering::Relaxed);
+        self.schedule_epoch.fetch_add(1, Ordering::Relaxed);
+        self.wake.notify_all();
+    }
+    pub fn is_reduced(&self) -> bool {
+        self.reduced.load(Ordering::Relaxed)
+    }
 
     /// Only the settings worker consumes refresh requests. Holding wake_lock
     /// around the predicate and notification avoids a lost wake during sleep.
-    fn wait_until(&self, deadline: Instant, refresh_on_request: bool) -> bool {
+    fn wait_until_epoch(
+        &self,
+        deadline: Instant,
+        refresh_on_request: bool,
+        observed_epoch: &mut u64,
+    ) -> bool {
         let mut guard = self.wake_lock.lock();
         loop {
             if self.stopped.load(Ordering::Relaxed) {
                 return false;
+            }
+            let epoch = self.schedule_epoch.load(Ordering::Relaxed);
+            if epoch != *observed_epoch {
+                *observed_epoch = epoch;
+                return true;
             }
             let refresh = refresh_on_request && self.refresh.swap(false, Ordering::Relaxed);
             let now = Instant::now();
@@ -97,11 +133,63 @@ impl MonitorControl {
             self.wake.wait_for(&mut guard, deadline - now);
         }
     }
+
+    pub fn wait_until(&self, deadline: Instant, refresh_on_request: bool) -> bool {
+        let mut observed_epoch = self.schedule_epoch.load(Ordering::Relaxed);
+        self.wait_until_epoch(deadline, refresh_on_request, &mut observed_epoch)
+    }
 }
 
 const FAST_INTERVAL: Duration = Duration::from_millis(500);
-const GPU_INTERVAL: Duration = Duration::from_secs(2);
+const FAST_REDUCED_INTERVAL: Duration = Duration::from_secs(2);
+const PROCESS_INTERVAL: Duration = Duration::from_secs(2);
+const PROCESS_REDUCED_INTERVAL: Duration = Duration::from_secs(5);
+const GPU_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+const GPU_SAMPLE_REDUCED_INTERVAL: Duration = Duration::from_secs(5);
+const NATIVE_GAUGE_INTERVAL: Duration = Duration::from_secs(2);
+const NATIVE_GAUGE_REDUCED_INTERVAL: Duration = Duration::from_secs(4);
+const NVIDIA_QUERY_INTERVAL: Duration = Duration::from_secs(5);
+const NVIDIA_REDUCED_QUERY_INTERVAL: Duration = Duration::from_secs(10);
+const NVIDIA_FAILURE_QUERY_INTERVAL: Duration = Duration::from_secs(60);
+const NVIDIA_FAILURE_REDUCED_QUERY_INTERVAL: Duration = Duration::from_secs(120);
+/// Keep the last successful NVIDIA reading across this many consecutive
+/// failed queries before reporting it as unavailable.
+const MAX_NVIDIA_QUERY_FAILURES: u8 = 2;
+/// Keep the last successful vendor GPU usage across this many transient
+/// counter misses before reporting the reading as unavailable.
+const MAX_GPU_USAGE_MISSES: u8 = 2;
+const NVIDIA_VENDOR_ID: u32 = 0x10DE;
 const FLAGS_INTERVAL: Duration = Duration::from_secs(15);
+const FLAGS_REDUCED_INTERVAL: Duration = Duration::from_secs(60);
+/// Retry transient counter or adapter initialization failures periodically.
+const INIT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const INIT_RETRY_REDUCED_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Whether a failed initialization may be attempted again at `now`.
+fn retry_due(last: Option<Instant>, now: Instant, interval: Duration) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= interval)
+}
+
+/// DXGI enumeration skips nvidia-smi when known hardware adapters exclude
+/// NVIDIA; an empty list means DXGI failed, so keep the nvidia-smi fallback.
+fn should_query_nvidia(adapters: &[gpu_adapters::GpuAdapterInfo]) -> bool {
+    adapters.is_empty()
+        || adapters
+            .iter()
+            .any(|adapter| adapter.vendor_id == NVIDIA_VENDOR_ID)
+}
+
+/// Successful queries follow the normal interval; failed queries back off so
+/// a broken nvidia-smi installation is not relaunched every few seconds.
+fn nvidia_query_due(last: Option<Instant>, failures: u8, now: Instant, reduced: bool) -> bool {
+    let interval = match (failures > 0, reduced) {
+        (false, false) => NVIDIA_QUERY_INTERVAL,
+        (false, true) => NVIDIA_REDUCED_QUERY_INTERVAL,
+        (true, false) => NVIDIA_FAILURE_QUERY_INTERVAL,
+        (true, true) => NVIDIA_FAILURE_REDUCED_QUERY_INTERVAL,
+    };
+    retry_due(last, now, interval)
+}
 
 /// Sum disk usage only for processes present in the previous refresh. A newly
 /// seen process reports lifetime counters on its first refresh, so its first
@@ -129,21 +217,29 @@ fn sum_known_disk_deltas(
 /// One long-lived worker per source bounds in-flight queries. Slow samples are
 /// collected without the shared lock, then publish only their owned fields.
 fn run_worker(
-    stats: &Mutex<SystemStats>,
+    stats: &Mutex<Arc<SystemStats>>,
     control: &MonitorControl,
     interval: Duration,
+    reduced_interval: Duration,
     refresh_on_request: bool,
     mut sample: impl FnMut() -> SystemStats,
     publish: impl Fn(&mut SystemStats, SystemStats),
 ) {
+    let mut observed_epoch = control.schedule_epoch.load(Ordering::Relaxed);
     let mut deadline = Instant::now();
-    while control.wait_until(deadline, refresh_on_request) {
+    while control.wait_until_epoch(deadline, refresh_on_request, &mut observed_epoch) {
         let started = Instant::now();
         let next = sample();
         if control.stopped.load(Ordering::Relaxed) {
             return;
         }
-        publish(&mut stats.lock(), next);
+        let mut published = stats.lock();
+        publish(Arc::make_mut(&mut published), next);
+        let interval = if control.is_reduced() {
+            reduced_interval
+        } else {
+            interval
+        };
         deadline = started + interval;
         // Skip missed periods instead of running a burst of catch-up queries.
         if deadline <= Instant::now() {
@@ -155,7 +251,7 @@ fn run_worker(
 /// Native metrics refresh twice per second independently of GPU/process and
 /// settings queries. Shutdown wakes sleeping workers; an active external query
 /// remains bounded by command::run_hidden's timeout.
-pub fn run_monitor(stats: Arc<Mutex<SystemStats>>, control: Arc<MonitorControl>) {
+pub fn run_monitor(stats: Arc<Mutex<Arc<SystemStats>>>, control: Arc<MonitorControl>) {
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let mut sys = System::new();
@@ -165,7 +261,8 @@ pub fn run_monitor(stats: Arc<Mutex<SystemStats>>, control: Arc<MonitorControl>)
             run_worker(
                 &stats,
                 &control,
-                GPU_INTERVAL,
+                PROCESS_INTERVAL,
+                PROCESS_REDUCED_INTERVAL,
                 false,
                 || {
                     sys.refresh_processes_specifics(
@@ -199,7 +296,7 @@ pub fn run_monitor(stats: Arc<Mutex<SystemStats>>, control: Arc<MonitorControl>)
                     };
                     last_disk = now;
                     disk_primed = true;
-                    let mut next = SystemStats {
+                    SystemStats {
                         process_count: sys.processes().len(),
                         running_process_names: sys
                             .processes()
@@ -210,12 +307,151 @@ pub fn run_monitor(stats: Arc<Mutex<SystemStats>>, control: Arc<MonitorControl>)
                                 )
                             })
                             .filter(|name| !name.is_empty())
-                            .collect(),
+                            .collect::<HashSet<String>>()
+                            .into(),
                         disk_read_mb_s,
                         disk_write_mb_s,
                         ..Default::default()
+                    }
+                },
+                publish_process_activity,
+            );
+        });
+        scope.spawn(|| {
+            // PDH GPU counters sample every two seconds; querying nvidia-smi
+            // spawns a process, so it is throttled to a slower cadence. Static
+            // name and driver fields are reloaded only after a failed query or
+            // on the first success.
+            let mut adapters = gpu_adapters::enumerate_gpu_adapters();
+            let mut primary_adapter = gpu_adapters::select_primary_adapter(&adapters).cloned();
+            let mut static_loaded = false;
+            let mut static_fields: Option<(String, String)> = None;
+            let mut nvidia_cached: Option<gpu_manager::GpuInfo> = None;
+            let mut nvidia_failures = 0u8;
+            let mut last_nvidia_query: Option<Instant> = None;
+            let mut gpu_usage_sampler = counters::GpuUsageSampler::new();
+            let mut gpu_memory_sampler = counters::GpuMemorySampler::new();
+            let mut last_gpu_init_retry = if primary_adapter.is_none()
+                || gpu_usage_sampler.is_none()
+                || gpu_memory_sampler.is_none()
+            {
+                Some(Instant::now())
+            } else {
+                None
+            };
+            let mut last_vendor_usages: Option<Vec<counters::GpuAdapterUsage>> = None;
+            let mut usage_misses = 0u8;
+            let mut last_vendor_memory: Option<Vec<counters::GpuAdapterMemory>> = None;
+            let mut memory_misses = 0u8;
+            run_worker(
+                &stats,
+                &control,
+                GPU_SAMPLE_INTERVAL,
+                GPU_SAMPLE_REDUCED_INTERVAL,
+                false,
+                || {
+                    let now = Instant::now();
+                    let reduced = control.is_reduced();
+                    let retry_interval = if reduced {
+                        INIT_RETRY_REDUCED_INTERVAL
+                    } else {
+                        INIT_RETRY_INTERVAL
                     };
-                    update_gpu(&mut next);
+                    let needs_init_retry = primary_adapter.is_none()
+                        || gpu_usage_sampler.is_none()
+                        || gpu_memory_sampler.is_none();
+                    if needs_init_retry && retry_due(last_gpu_init_retry, now, retry_interval) {
+                        last_gpu_init_retry = Some(now);
+                        if primary_adapter.is_none() {
+                            adapters = gpu_adapters::enumerate_gpu_adapters();
+                            primary_adapter =
+                                gpu_adapters::select_primary_adapter(&adapters).cloned();
+                            nvidia_failures = 0;
+                            last_nvidia_query = None;
+                        }
+                        if gpu_usage_sampler.is_none() {
+                            gpu_usage_sampler = counters::GpuUsageSampler::new();
+                        }
+                        if gpu_memory_sampler.is_none() {
+                            gpu_memory_sampler = counters::GpuMemorySampler::new();
+                        }
+                    }
+                    let vendor_usages = match gpu_usage_sampler
+                        .as_mut()
+                        .map(counters::GpuUsageSampler::sample)
+                    {
+                        Some(Some(readings)) => {
+                            usage_misses = 0;
+                            last_vendor_usages = Some(readings.clone());
+                            Some(readings)
+                        }
+                        Some(None) => {
+                            usage_misses = usage_misses.saturating_add(1);
+                            if usage_misses <= MAX_GPU_USAGE_MISSES {
+                                last_vendor_usages.clone()
+                            } else {
+                                last_vendor_usages = None;
+                                None
+                            }
+                        }
+                        None => None,
+                    };
+                    let vendor_memory = match gpu_memory_sampler
+                        .as_mut()
+                        .map(counters::GpuMemorySampler::sample)
+                    {
+                        Some(Some(readings)) => {
+                            memory_misses = 0;
+                            last_vendor_memory = Some(readings.clone());
+                            Some(readings)
+                        }
+                        Some(None) => {
+                            memory_misses = memory_misses.saturating_add(1);
+                            if memory_misses <= MAX_GPU_USAGE_MISSES {
+                                last_vendor_memory.clone()
+                            } else {
+                                last_vendor_memory = None;
+                                None
+                            }
+                        }
+                        None => None,
+                    };
+                    if should_query_nvidia(&adapters)
+                        && nvidia_query_due(last_nvidia_query, nvidia_failures, now, reduced)
+                    {
+                        let include_static = !static_loaded;
+                        match gpu_manager::get_gpu_info(include_static).into_iter().next() {
+                            Some(mut gpu) => {
+                                if include_static {
+                                    static_fields =
+                                        Some((gpu.name.clone(), gpu.driver_version.clone()));
+                                    static_loaded = true;
+                                } else if let Some((name, driver)) = &static_fields {
+                                    gpu.name = name.clone();
+                                    gpu.driver_version = driver.clone();
+                                }
+                                nvidia_failures = 0;
+                                nvidia_cached = Some(gpu);
+                            }
+                            None => {
+                                static_loaded = false;
+                                static_fields = None;
+                                nvidia_failures = nvidia_failures.saturating_add(1);
+                                if nvidia_failures > MAX_NVIDIA_QUERY_FAILURES {
+                                    nvidia_cached = None;
+                                }
+                            }
+                        }
+                        last_nvidia_query = Some(now);
+                    }
+                    let mut next = SystemStats::default();
+                    apply_gpu(
+                        &mut next,
+                        primary_adapter.as_ref(),
+                        vendor_usages.as_deref(),
+                        vendor_memory.as_deref(),
+                        nvidia_cached.as_ref(),
+                    );
                     next
                 },
                 publish_gpu,
@@ -226,6 +462,7 @@ pub fn run_monitor(stats: Arc<Mutex<SystemStats>>, control: Arc<MonitorControl>)
                 &stats,
                 &control,
                 FLAGS_INTERVAL,
+                FLAGS_REDUCED_INTERVAL,
                 true,
                 || {
                     let mut next = SystemStats::default();
@@ -247,10 +484,24 @@ pub fn run_monitor(stats: Arc<Mutex<SystemStats>>, control: Arc<MonitorControl>)
         let mut last_adapter_refresh = Instant::now();
         const ADAPTER_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
         let mut native = SystemStats::default();
+        let mut cpu_frequency_sampler = counters::CpuFrequencySampler::new();
+        let mut cpu_power_sampler = counters::CpuPowerSampler::new();
+        let mut thermal_sampler = counters::ThermalZoneSampler::new();
+        let mut last_power_sample: Option<Instant> = None;
+        let mut last_thermal_sample: Option<Instant> = None;
+        let mut last_counter_retry = if cpu_frequency_sampler.is_none()
+            || cpu_power_sampler.is_none()
+            || thermal_sampler.is_none()
+        {
+            Some(Instant::now())
+        } else {
+            None
+        };
         run_worker(
             &stats,
             &control,
             FAST_INTERVAL,
+            FAST_REDUCED_INTERVAL,
             false,
             || {
                 sys.refresh_memory();
@@ -277,6 +528,47 @@ pub fn run_monitor(stats: Arc<Mutex<SystemStats>>, control: Arc<MonitorControl>)
                 native.net_rx_kb_s = rx_bytes as f32 / 1024.0 / elapsed;
                 native.net_tx_kb_s = tx_bytes as f32 / 1024.0 / elapsed;
                 update_native_stats(&mut native, &sys);
+                let reduced = control.is_reduced();
+                let retry_interval = if reduced {
+                    INIT_RETRY_REDUCED_INTERVAL
+                } else {
+                    INIT_RETRY_INTERVAL
+                };
+                let needs_counter_retry = cpu_frequency_sampler.is_none()
+                    || cpu_power_sampler.is_none()
+                    || thermal_sampler.is_none();
+                if needs_counter_retry && retry_due(last_counter_retry, now, retry_interval) {
+                    last_counter_retry = Some(now);
+                    if cpu_frequency_sampler.is_none() {
+                        cpu_frequency_sampler = counters::CpuFrequencySampler::new();
+                    }
+                    if cpu_power_sampler.is_none() {
+                        cpu_power_sampler = counters::CpuPowerSampler::new();
+                    }
+                    if thermal_sampler.is_none() {
+                        thermal_sampler = counters::ThermalZoneSampler::new();
+                    }
+                }
+                if let Some(sampler) = cpu_frequency_sampler.as_mut() {
+                    native.cpu_frequency_mhz = sampler.sample();
+                }
+                let gauge_interval = if reduced {
+                    NATIVE_GAUGE_REDUCED_INTERVAL
+                } else {
+                    NATIVE_GAUGE_INTERVAL
+                };
+                if retry_due(last_power_sample, now, gauge_interval) {
+                    if let Some(sampler) = cpu_power_sampler.as_mut() {
+                        native.cpu_power_w = sampler.sample();
+                        last_power_sample = Some(now);
+                    }
+                }
+                if retry_due(last_thermal_sample, now, gauge_interval) {
+                    if let Some(sampler) = thermal_sampler.as_mut() {
+                        native.cpu_temperature_c = sampler.sample();
+                        last_thermal_sample = Some(now);
+                    }
+                }
                 native.clone()
             },
             publish_native,
@@ -295,6 +587,9 @@ fn publish_native(stats: &mut SystemStats, next: SystemStats) {
     stats.cpu_name = next.cpu_name;
     stats.cpu_cores = next.cpu_cores;
     stats.cpu_threads = next.cpu_threads;
+    stats.cpu_frequency_mhz = next.cpu_frequency_mhz;
+    stats.cpu_power_w = next.cpu_power_w;
+    stats.cpu_temperature_c = next.cpu_temperature_c;
     stats.ram_used_gb = next.ram_used_gb;
     stats.ram_total_gb = next.ram_total_gb;
     stats.ram_usage_percent = next.ram_usage_percent;
@@ -305,7 +600,7 @@ fn publish_native(stats: &mut SystemStats, next: SystemStats) {
     push_history(&mut stats.net_history, next.net_rx_kb_s + next.net_tx_kb_s);
 }
 
-fn publish_gpu(stats: &mut SystemStats, next: SystemStats) {
+fn publish_process_activity(stats: &mut SystemStats, next: SystemStats) {
     stats.process_count = next.process_count;
     stats.running_process_names = next.running_process_names;
     stats.disk_read_mb_s = next.disk_read_mb_s;
@@ -314,6 +609,10 @@ fn publish_gpu(stats: &mut SystemStats, next: SystemStats) {
         &mut stats.disk_history,
         next.disk_read_mb_s + next.disk_write_mb_s,
     );
+}
+
+fn publish_gpu(stats: &mut SystemStats, next: SystemStats) {
+    stats.gpu_detected = next.gpu_detected;
     stats.gpu_available = next.gpu_available;
     stats.gpu_name = next.gpu_name;
     stats.gpu_driver = next.gpu_driver;
@@ -369,17 +668,81 @@ fn update_native_stats(stats: &mut SystemStats, sys: &System) {
     };
 }
 
-fn update_gpu(stats: &mut SystemStats) {
-    let gpu = gpu_manager::get_gpu_info().into_iter().next();
-    stats.gpu_available = gpu.is_some();
-    if let Some(gpu) = gpu {
-        stats.gpu_name = gpu.name;
-        stats.gpu_driver = gpu.driver_version;
-        stats.gpu_usage = gpu.usage_percent;
-        stats.gpu_temp = gpu.temperature;
-        stats.gpu_mem_used_mb = gpu.memory_used_mb;
-        stats.gpu_mem_total_mb = gpu.memory_total_mb;
+fn apply_gpu(
+    stats: &mut SystemStats,
+    adapter: Option<&gpu_adapters::GpuAdapterInfo>,
+    vendor_usages: Option<&[counters::GpuAdapterUsage]>,
+    vendor_memory: Option<&[counters::GpuAdapterMemory]>,
+    nvidia: Option<&gpu_manager::GpuInfo>,
+) {
+    let adapter_usage = match adapter {
+        Some(adapter) => vendor_usages.and_then(|readings| {
+            readings
+                .iter()
+                .find(|reading| reading.luid_key == adapter.luid_key)
+                .map(|reading| reading.usage_percent)
+        }),
+        None => vendor_usages.and_then(|readings| {
+            readings
+                .iter()
+                .map(|reading| reading.usage_percent)
+                .filter(|value| value.is_finite())
+                .fold(None, |best: Option<f32>, value| {
+                    Some(best.map_or(value, |current| current.max(value)))
+                })
+        }),
+    };
+    let nvidia =
+        nvidia.filter(|_| adapter.is_none_or(|adapter| adapter.vendor_id == NVIDIA_VENDOR_ID));
+    let vendor_usage = adapter_usage.filter(|value| value.is_finite());
+    let usage = if adapter.is_some() {
+        vendor_usage.or_else(|| nvidia.map(|gpu| gpu.usage_percent))
+    } else {
+        nvidia.map(|gpu| gpu.usage_percent).or(vendor_usage)
+    };
+    stats.gpu_detected = adapter.is_some() || nvidia.is_some() || usage.is_some();
+    stats.gpu_available = usage.is_some();
+    if let Some(usage) = usage {
+        stats.gpu_usage = usage.clamp(0.0, 100.0);
     }
+    if let Some(adapter) = adapter {
+        stats.gpu_name = adapter.name.clone();
+        stats.gpu_mem_total_mb = adapter.dedicated_video_memory_bytes / (1024 * 1024);
+        if let Some(readings) = vendor_memory {
+            if let Some(reading) = readings
+                .iter()
+                .find(|reading| reading.luid_key == adapter.luid_key)
+            {
+                stats.gpu_mem_used_mb = reading.dedicated_bytes / (1024 * 1024);
+            }
+        }
+    }
+    if let Some(gpu) = nvidia {
+        if adapter.is_none() {
+            stats.gpu_name = gpu.name.clone();
+            stats.gpu_mem_used_mb = gpu.memory_used_mb;
+            stats.gpu_mem_total_mb = gpu.memory_total_mb;
+        } else {
+            if stats.gpu_mem_used_mb == 0 {
+                stats.gpu_mem_used_mb = gpu.memory_used_mb;
+            }
+            if stats.gpu_mem_total_mb == 0 {
+                stats.gpu_mem_total_mb = gpu.memory_total_mb;
+            }
+        }
+        stats.gpu_driver = gpu.driver_version.clone();
+        stats.gpu_temp = gpu.temperature;
+    }
+}
+
+fn update_gpu(
+    stats: &mut SystemStats,
+    adapter: Option<&gpu_adapters::GpuAdapterInfo>,
+    vendor_usages: Option<&[counters::GpuAdapterUsage]>,
+    vendor_memory: Option<&[counters::GpuAdapterMemory]>,
+) {
+    let gpu = gpu_manager::get_gpu_info(true).into_iter().next();
+    apply_gpu(stats, adapter, vendor_usages, vendor_memory, gpu.as_ref());
 }
 
 fn update_flags(stats: &mut SystemStats) {
@@ -411,395 +774,53 @@ pub fn collect_diagnostics() -> SystemStats {
     sys.refresh_cpu_all();
     sys.refresh_memory();
     sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, ProcessRefreshKind::new());
-    std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+    // Prime the PDH rate counters before the CPU baseline sleep so the single
+    // diagnostic sample has a measurable interval.
+    let mut cpu_frequency_sampler = counters::CpuFrequencySampler::new();
+    let mut gpu_usage_sampler = counters::GpuUsageSampler::new();
+    let mut gpu_memory_sampler = counters::GpuMemorySampler::new();
+    let mut cpu_power_sampler = counters::CpuPowerSampler::new();
+    let mut thermal_sampler = counters::ThermalZoneSampler::new();
+    if let Some(sampler) = cpu_frequency_sampler.as_mut() {
+        let _ = sampler.sample();
+    }
+    if let Some(sampler) = gpu_usage_sampler.as_mut() {
+        let _ = sampler.sample();
+    }
+    if let Some(sampler) = cpu_power_sampler.as_mut() {
+        let _ = sampler.sample();
+    }
+    std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.max(Duration::from_millis(250)));
     sys.refresh_cpu_all();
     let mut stats = SystemStats::default();
     update_native_stats(&mut stats, &sys);
+    stats.cpu_frequency_mhz = cpu_frequency_sampler
+        .as_mut()
+        .and_then(counters::CpuFrequencySampler::sample);
+    stats.cpu_power_w = cpu_power_sampler
+        .as_mut()
+        .and_then(counters::CpuPowerSampler::sample);
+    stats.cpu_temperature_c = thermal_sampler
+        .as_mut()
+        .and_then(counters::ThermalZoneSampler::sample);
     stats.process_count = sys.processes().len();
-    update_gpu(&mut stats);
+    let adapters = gpu_adapters::enumerate_gpu_adapters();
+    let primary_adapter = gpu_adapters::select_primary_adapter(&adapters);
+    let vendor_usages = gpu_usage_sampler
+        .as_mut()
+        .and_then(counters::GpuUsageSampler::sample);
+    let vendor_memory = gpu_memory_sampler
+        .as_mut()
+        .and_then(counters::GpuMemorySampler::sample);
+    update_gpu(
+        &mut stats,
+        primary_adapter,
+        vendor_usages.as_deref(),
+        vendor_memory.as_deref(),
+    );
     update_flags(&mut stats);
     stats
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::mpsc;
-
-    struct StopOnDrop<'a>(&'a MonitorControl);
-    impl Drop for StopOnDrop<'_> {
-        fn drop(&mut self) {
-            self.0.stop();
-        }
-    }
-
-    #[test]
-    fn disk_deltas_skip_first_sighting_of_new_processes() {
-        let mut previous = HashSet::new();
-        let existing = sysinfo::Pid::from_u32(10);
-        let spawned = sysinfo::Pid::from_u32(20);
-        let existing_start = 1_000;
-
-        // The unprimed tick only records the baseline.
-        assert_eq!(
-            sum_known_disk_deltas(
-                [(existing, existing_start, 5_000, 1_000)],
-                &mut previous,
-                false
-            ),
-            (0, 0)
-        );
-        assert_eq!(previous, HashSet::from([(existing, existing_start)]));
-
-        // Steady processes are summed; a newly spawned PID is skipped once.
-        assert_eq!(
-            sum_known_disk_deltas(
-                [
-                    (existing, existing_start, 300, 100),
-                    (spawned, 2_000, 9_000_000, 4_000_000),
-                ],
-                &mut previous,
-                true,
-            ),
-            (300, 100)
-        );
-        assert_eq!(
-            previous,
-            HashSet::from([(existing, existing_start), (spawned, 2_000)])
-        );
-
-        // The new PID contributes on its next tick.
-        assert_eq!(
-            sum_known_disk_deltas(
-                [
-                    (existing, existing_start, 50, 25),
-                    (spawned, 2_000, 200, 150),
-                ],
-                &mut previous,
-                true
-            ),
-            (250, 175)
-        );
-
-        // A recycled PID with a different start time is treated as a new process.
-        assert_eq!(
-            sum_known_disk_deltas(
-                [
-                    (existing, existing_start, 10, 10),
-                    (spawned, 3_000, 8_000_000, 7_000_000),
-                ],
-                &mut previous,
-                true
-            ),
-            (10, 10)
-        );
-        assert_eq!(
-            previous,
-            HashSet::from([(existing, existing_start), (spawned, 3_000)])
-        );
-        assert_eq!(
-            sum_known_disk_deltas([(spawned, 3_000, 200, 150)], &mut previous, true),
-            (200, 150)
-        );
-
-        // An exited PID leaves the baseline and is treated as new if reused.
-        assert_eq!(
-            sum_known_disk_deltas([(spawned, 3_000, 200, 150)], &mut previous, true),
-            (200, 150)
-        );
-        assert_eq!(previous, HashSet::from([(spawned, 3_000)]));
-        assert_eq!(
-            sum_known_disk_deltas(
-                [(existing, existing_start, 9_000, 9_000)],
-                &mut previous,
-                true
-            ),
-            (0, 0)
-        );
-        assert_eq!(
-            sum_known_disk_deltas(
-                [
-                    (existing, existing_start, u64::MAX, 1),
-                    (existing, existing_start, 1, 1),
-                ],
-                &mut previous,
-                true
-            ),
-            (u64::MAX, 2)
-        );
-        assert_eq!(
-            sum_known_disk_deltas(Vec::new(), &mut previous, true),
-            (0, 0)
-        );
-        assert!(previous.is_empty());
-    }
-
-    #[test]
-    fn minimal_disk_refresh_keeps_process_names() {
-        let mut sys = System::new();
-        sys.refresh_processes_specifics(
-            sysinfo::ProcessesToUpdate::All,
-            ProcessRefreshKind::new().with_disk_usage(),
-        );
-        assert!(!sys.processes().is_empty());
-        let pid = sysinfo::Pid::from_u32(std::process::id());
-        let current = sys
-            .process(pid)
-            .expect("current process must be present in the process list");
-        assert!(!current.name().is_empty());
-        assert!(current.start_time() > 0);
-        let current_name = std::env::current_exe()
-            .expect("current executable path")
-            .file_name()
-            .expect("current executable file name")
-            .to_string_lossy()
-            .to_lowercase();
-        assert_eq!(
-            current.name().to_string_lossy().to_lowercase(),
-            current_name
-        );
-    }
-
-    #[test]
-    fn slow_gpu_and_settings_do_not_block_native_publication() {
-        let stats = Arc::new(Mutex::new(SystemStats::default()));
-        let control = Arc::new(MonitorControl::default());
-        let (started_tx, started_rx) = mpsc::channel();
-        let (gpu_release_tx, gpu_release_rx) = mpsc::channel();
-        let (flags_release_tx, flags_release_rx) = mpsc::channel();
-        let (native_tx, native_rx) = mpsc::channel();
-        std::thread::scope(|scope| {
-            let _stop = StopOnDrop(&control);
-            for (release, refresh, publish) in [
-                (
-                    gpu_release_rx,
-                    false,
-                    publish_gpu as fn(&mut SystemStats, SystemStats),
-                ),
-                (
-                    flags_release_rx,
-                    true,
-                    publish_flags as fn(&mut SystemStats, SystemStats),
-                ),
-            ] {
-                let started = started_tx.clone();
-                let stats = &stats;
-                let control = &control;
-                scope.spawn(move || {
-                    run_worker(
-                        stats,
-                        control,
-                        Duration::from_secs(30),
-                        refresh,
-                        || {
-                            started.send(()).unwrap();
-                            release.recv_timeout(Duration::from_secs(5)).unwrap();
-                            SystemStats {
-                                gpu_available: true,
-                                flags_ready: true,
-                                ..Default::default()
-                            }
-                        },
-                        publish,
-                    );
-                });
-            }
-            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            scope.spawn(|| {
-                let mut count = 0;
-                run_worker(
-                    &stats,
-                    &control,
-                    Duration::from_millis(5),
-                    false,
-                    || {
-                        count += 1;
-                        SystemStats {
-                            cpu_usage_total: count as f32,
-                            ..Default::default()
-                        }
-                    },
-                    |stats, next| {
-                        publish_native(stats, next);
-                        native_tx.send(()).unwrap();
-                    },
-                );
-            });
-            for _ in 0..3 {
-                native_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            }
-            assert!(stats.lock().cpu_usage_total >= 3.0);
-            control.stop();
-            gpu_release_tx.send(()).unwrap();
-            flags_release_tx.send(()).unwrap();
-        });
-        // Results completed after stop are discarded, including slow sources.
-        let stats = stats.lock();
-        assert!(stats.cpu_usage_total >= 3.0);
-        assert!(!stats.gpu_available);
-        assert!(!stats.flags_ready);
-    }
-
-    #[test]
-    fn source_publication_preserves_other_fields_and_clears_missing_gpu() {
-        let mut stats = SystemStats {
-            cpu_usage_total: 21.0,
-            gpu_available: true,
-            gpu_name: "old adapter".to_string(),
-            gpu_temp: 75.0,
-            game_mode_on: Some(true),
-            cpu_history: VecDeque::from([5.0]),
-            ram_history: VecDeque::from([10.0]),
-            gpu_history: VecDeque::from([50.0]),
-            ..Default::default()
-        };
-        publish_gpu(&mut stats, SystemStats::default());
-        assert!(!stats.gpu_available);
-        assert!(stats.gpu_name.is_empty());
-        assert_eq!(stats.gpu_temp, 0.0);
-        assert_eq!(stats.cpu_usage_total, 21.0);
-        assert_eq!(stats.game_mode_on, Some(true));
-        assert!(stats.gpu_history.is_empty());
-        assert_eq!(stats.cpu_history, VecDeque::from([5.0]));
-        assert_eq!(stats.ram_history, VecDeque::from([10.0]));
-        publish_gpu(
-            &mut stats,
-            SystemStats {
-                gpu_available: true,
-                gpu_usage: 33.0,
-                ..Default::default()
-            },
-        );
-        assert_eq!(stats.gpu_history, VecDeque::from([33.0]));
-        publish_flags(
-            &mut stats,
-            SystemStats {
-                flags_ready: true,
-                settings_query_errors: vec!["query failed".to_string()],
-                ..Default::default()
-            },
-        );
-        assert_eq!(stats.cpu_usage_total, 21.0);
-        assert_eq!(stats.game_mode_on, None);
-        assert_eq!(stats.settings_query_errors, ["query failed"]);
-        publish_native(
-            &mut stats,
-            SystemStats {
-                cpu_usage_total: 42.0,
-                ..Default::default()
-            },
-        );
-        assert!(stats.flags_ready);
-        assert_eq!(stats.settings_query_errors, ["query failed"]);
-        assert_eq!(stats.cpu_usage_total, 42.0);
-        assert_eq!(stats.cpu_history, VecDeque::from([5.0, 42.0]));
-        assert_eq!(stats.ram_history, VecDeque::from([10.0, 0.0]));
-    }
-
-    #[test]
-    fn telemetry_histories_record_disk_and_network_rates() {
-        let mut stats = SystemStats::default();
-        publish_gpu(
-            &mut stats,
-            SystemStats {
-                gpu_available: true,
-                gpu_usage: 10.0,
-                disk_read_mb_s: 2.5,
-                disk_write_mb_s: 0.5,
-                ..Default::default()
-            },
-        );
-        assert_eq!(stats.disk_read_mb_s, 2.5);
-        assert_eq!(stats.disk_write_mb_s, 0.5);
-        assert_eq!(stats.disk_history, VecDeque::from([3.0]));
-        publish_gpu(
-            &mut stats,
-            SystemStats {
-                disk_read_mb_s: 1.0,
-                disk_write_mb_s: 0.0,
-                ..Default::default()
-            },
-        );
-        assert_eq!(stats.disk_history, VecDeque::from([3.0, 1.0]));
-        publish_native(
-            &mut stats,
-            SystemStats {
-                net_rx_kb_s: 40.0,
-                net_tx_kb_s: 24.0,
-                ..Default::default()
-            },
-        );
-        assert_eq!(stats.net_rx_kb_s, 40.0);
-        assert_eq!(stats.net_tx_kb_s, 24.0);
-        assert_eq!(stats.net_history, VecDeque::from([64.0]));
-        assert_eq!(stats.disk_history, VecDeque::from([3.0, 1.0]));
-        assert!(is_loopback_interface("Loopback Pseudo-Interface 1"));
-        assert!(is_loopback_interface("lo"));
-        assert!(!is_loopback_interface("Ethernet"));
-    }
-
-    #[test]
-    fn refresh_during_query_is_retained_without_overlapping_workers() {
-        let stats = Mutex::new(SystemStats::default());
-        let control = MonitorControl::default();
-        let (started_tx, started_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let (published_tx, published_rx) = mpsc::channel();
-        std::thread::scope(|scope| {
-            let _stop = StopOnDrop(&control);
-            let stats = &stats;
-            let control = &control;
-            scope.spawn(move || {
-                run_worker(
-                    stats,
-                    control,
-                    Duration::from_secs(30),
-                    true,
-                    || {
-                        started_tx.send(()).unwrap();
-                        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                        SystemStats::default()
-                    },
-                    |stats, next| {
-                        publish_flags(stats, next);
-                        published_tx.send(()).unwrap();
-                    },
-                );
-            });
-            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            control.request_refresh();
-            control.request_refresh();
-            assert!(matches!(
-                started_rx.try_recv(),
-                Err(mpsc::TryRecvError::Empty)
-            ));
-            release_tx.send(()).unwrap();
-            published_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            release_tx.send(()).unwrap();
-            published_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            control.stop();
-        });
-        assert!(started_rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn stop_wakes_idle_worker_and_refresh_is_consumed_once() {
-        let control = MonitorControl::default();
-        control.request_refresh();
-        assert!(control.wait_until(Instant::now(), true));
-        assert!(!control.refresh.load(Ordering::Relaxed));
-        std::thread::scope(|scope| {
-            let _stop = StopOnDrop(&control);
-            let (tx, rx) = mpsc::channel();
-            let control = &control;
-            scope.spawn(move || {
-                tx.send(control.wait_until(Instant::now() + Duration::from_secs(30), false))
-                    .unwrap();
-            });
-            control.stop();
-            assert!(!rx.recv_timeout(Duration::from_secs(2)).unwrap());
-        });
-    }
-}
+mod tests;

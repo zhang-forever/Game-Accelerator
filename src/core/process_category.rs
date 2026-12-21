@@ -364,6 +364,7 @@ mod tests {
         ProcessInfo {
             name: name.to_string(),
             pid,
+            start_time: 0,
             cpu_usage: 0.0,
             memory_mb,
             is_whitelisted: false,

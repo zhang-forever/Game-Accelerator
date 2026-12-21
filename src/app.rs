@@ -1,3 +1,5 @@
+mod priority_watch;
+
 use crate::config::AppConfig;
 use crate::core::game_scanner::DetectedGame;
 use crate::core::startup_manager::StartupItem;
@@ -8,7 +10,7 @@ use crate::ui::{dashboard, gpu_page, process_page, settings_page, system_opt_pag
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 type BackgroundResult<T> = Arc<Mutex<Option<T>>>;
 type ActionUpdate = (ActionTarget, Result<String, String>);
@@ -17,6 +19,9 @@ type ProcessUpdate = (
     Option<String>,
 );
 type GameScanUpdate = (Vec<DetectedGame>, HashSet<String>, u64);
+
+const ACTIVE_REPAINT_INTERVAL: Duration = Duration::from_millis(500);
+const MINIMIZED_REPAINT_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Navigation pages available in the application sidebar.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,7 +60,7 @@ impl Page {
 /// state, process list, and configuration.
 pub struct GameAcceleratorApp {
     pub current_page: Page,
-    pub stats: Arc<Mutex<SystemStats>>,
+    pub stats: Arc<Mutex<Arc<SystemStats>>>,
     pub config: AppConfig,
     pub boost_result: Option<BoostResult>,
     pub last_boost_time: Option<String>,
@@ -96,6 +101,8 @@ pub struct GameAcceleratorApp {
     pub game_scan_initialized: bool,
     game_scan_generation: u64,
     boost_channel: BackgroundResult<BoostUpdate>,
+    priority_watcher: priority_watch::PriorityWatcher,
+    pub priority_watch_busy: bool,
     action_channel: BackgroundResult<ActionUpdate>,
     location_channel: BackgroundResult<(LocationTarget, Result<(), String>)>,
     location_busy: bool,
@@ -148,6 +155,7 @@ pub enum ProcessSort {
 pub struct ProcessInfo {
     pub name: String,
     pub pid: u32,
+    pub start_time: u64,
     pub cpu_usage: f32,
     pub memory_mb: u64,
     pub is_whitelisted: bool,
@@ -190,7 +198,7 @@ impl GameAcceleratorApp {
         };
         theme::apply(&cc.egui_ctx, config.ui_theme);
 
-        let stats = Arc::new(Mutex::new(SystemStats::default()));
+        let stats = Arc::new(Mutex::new(Arc::new(SystemStats::default())));
         let monitor_control = Arc::new(MonitorControl::default());
 
         let stats_clone = stats.clone();
@@ -225,6 +233,8 @@ impl GameAcceleratorApp {
             is_boosting: false,
             is_admin: crate::core::elevation::is_elevated(),
             boost_channel: Arc::new(Mutex::new(None)),
+            priority_watcher: priority_watch::PriorityWatcher::new(),
+            priority_watch_busy: false,
             settings_status,
             config_load_failed,
             config_lists_version: 0,
@@ -299,6 +309,7 @@ impl GameAcceleratorApp {
             || self.is_restoring
             || self.action_busy
             || self.process_refresh_busy
+            || self.priority_watcher.is_busy()
             || self.session_active()
         {
             return;
@@ -311,6 +322,8 @@ impl GameAcceleratorApp {
             self.sysopt_status = None;
         }
         self.is_boosting = true;
+        self.priority_watcher.reset_for_session();
+        self.sync_priority_watch_busy();
 
         let config = self.config.clone();
         let game = self.config.selected_game.clone();
@@ -340,7 +353,17 @@ impl GameAcceleratorApp {
                     self.boost_started_at = Some(Instant::now());
                 }
                 self.boost_result = Some(result);
+                let priority_applied = session.has_priority_changes();
                 self.boost_session = active.then_some(session);
+                if priority_applied {
+                    // Boost already raised the running game; skip the watcher's
+                    // redundant first scan until that process instance exits.
+                    self.priority_watcher.mark_started_from_boost(
+                        self.config.selected_game.as_deref(),
+                        Instant::now(),
+                    );
+                    self.sync_priority_watch_busy();
+                }
                 self.sysopt_status = None;
                 self.last_boost_time = Some(format_clock_time());
                 self.is_boosting = false;
@@ -357,6 +380,8 @@ impl GameAcceleratorApp {
                     self.boost_session_running = false;
                     self.boost_started_at = None;
                     self.boost_result = None;
+                    self.priority_watcher.reset_for_session();
+                    self.sync_priority_watch_busy();
                     self.sysopt_status = Some("✓ 加速会话已结束，原设置已恢复".to_string());
                 } else {
                     self.close_after_work = false;
@@ -387,10 +412,56 @@ impl GameAcceleratorApp {
         format!("{:02}:{:02}", seconds / 60, seconds % 60)
     }
 
+    fn sync_priority_watch_busy(&mut self) {
+        self.priority_watch_busy = self.priority_watcher.is_busy();
+    }
+
+    /// Apply the game priority option whenever the selected game is running
+    /// during an active session, including a later relaunch in that session.
+    fn watch_game_priority(&mut self) {
+        let game = self
+            .config
+            .selected_game
+            .as_deref()
+            .filter(|game| !game.trim().is_empty());
+        let game_running = game.is_some_and(|game| {
+            let stats = self.stats.lock();
+            crate::core::process_manager::selected_game_is_running(
+                game,
+                &stats.running_process_names,
+            )
+        });
+        let request = priority_watch::WatchContext {
+            enabled: self.config.set_high_priority,
+            session_active: self.session_active(),
+            blocked: self.is_boosting
+                || self.is_restoring
+                || self.action_busy
+                || self.process_refresh_busy
+                || self.close_after_work
+                || self.exit_ready
+                || self.smoke_test.is_some(),
+            game,
+            game_running,
+            now: Instant::now(),
+        };
+        self.priority_watcher.watch(request);
+        self.sync_priority_watch_busy();
+    }
+
+    fn poll_priority_watch(&mut self) {
+        let event = self.priority_watcher.poll(Instant::now());
+        self.sync_priority_watch_busy();
+        if let Some(event) = event {
+            priority_watch::apply_event(event, &mut self.boost_session, &mut self.boost_result);
+        }
+    }
+
     pub fn restore_boost(&mut self) {
         if self.is_boosting
             || self.is_restoring
             || self.action_busy
+            || self.priority_watcher.is_busy()
             || !self.session_active()
             || self.process_refresh_busy
         {
@@ -401,6 +472,8 @@ impl GameAcceleratorApp {
             self.boost_started_at = None;
             self.boost_session = None;
             self.boost_result = None;
+            self.priority_watcher.reset_for_session();
+            self.sync_priority_watch_busy();
             self.sysopt_status = Some("✓ 加速会话已结束（本次未更改系统默认项）".to_string());
             return;
         }
@@ -548,7 +621,7 @@ impl GameAcceleratorApp {
         let path = path.to_path_buf();
         let channel = self.location_channel.clone();
         std::thread::spawn(move || {
-            let result = crate::core::process_manager::open_process_location(&path);
+            let result = crate::core::process_location::open_process_location(&path);
             *channel.lock() = Some((target, result));
         });
     }
@@ -596,7 +669,7 @@ impl GameAcceleratorApp {
         let processes: Vec<_> = processes
             .into_iter()
             .filter(|process| process.can_close(&self.config))
-            .map(|process| (process.pid, process.name))
+            .map(|process| (process.pid, process.name, process.start_time))
             .collect();
         std::thread::spawn(move || {
             let report =
@@ -626,6 +699,7 @@ impl GameAcceleratorApp {
                     is_protected: process.is_protected,
                     name: process.name,
                     pid: process.pid,
+                    start_time: process.start_time,
                     cpu_usage: process.cpu_usage,
                     memory_mb: process.memory_mb,
                     parent_pid: process.parent_pid,
@@ -694,6 +768,7 @@ impl GameAcceleratorApp {
                     && !self.is_restoring
                     && !self.action_busy
                     && !self.process_refresh_busy
+                    && !self.priority_watcher.is_busy()
                     && !self.session_active();
                 if self.is_admin {
                     crate::ui::widgets::status_badge(ui, "管理员模式", p.success);
@@ -797,30 +872,45 @@ fn format_clock_time() -> String {
 }
 
 /// Friendly preset name for a process basename or executable path.
-pub fn game_display_name(game: &str) -> String {
-    let file = crate::core::process_manager::normalize_exe_name(game);
-    match file.as_str() {
-        "valorant-win64-shipping.exe" => "无畏契约",
-        "league of legends.exe" => "英雄联盟",
-        "crossfire.exe" | "crossfire_x64.exe" => "穿越火线",
-        "nzmclient.exe" => "逆战：未来",
-        "cs2.exe" => "CS2",
-        _ => game.rsplit(['\\', '/']).next().unwrap_or(game),
+pub fn game_display_name(game: &str) -> &str {
+    let trimmed = game.trim().trim_matches('"');
+    let file = trimmed.rsplit(['\\', '/']).next().unwrap_or_default();
+    if file.eq_ignore_ascii_case("valorant-win64-shipping.exe") {
+        "无畏契约"
+    } else if file.eq_ignore_ascii_case("league of legends.exe") {
+        "英雄联盟"
+    } else if file.eq_ignore_ascii_case("crossfire.exe")
+        || file.eq_ignore_ascii_case("crossfire_x64.exe")
+    {
+        "穿越火线"
+    } else if file.eq_ignore_ascii_case("nzmclient.exe") {
+        "逆战：未来"
+    } else if file.eq_ignore_ascii_case("cs2.exe") {
+        "CS2"
+    } else {
+        game.rsplit(['\\', '/']).next().unwrap_or(game)
     }
-    .to_string()
 }
 
 impl eframe::App for GameAcceleratorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
+        self.monitor_control.set_reduced(minimized);
+        ctx.request_repaint_after(if minimized {
+            MINIMIZED_REPAINT_INTERVAL
+        } else {
+            ACTIVE_REPAINT_INTERVAL
+        });
 
         // Pick up the result of any in-flight background boost.
         self.poll_boost();
+        self.poll_priority_watch();
         self.poll_action();
         self.poll_location();
         self.poll_processes();
         self.poll_game_scan();
         self.poll_startup_items();
+        self.watch_game_priority();
         if self.smoke_test.is_some() {
             let stats = self.stats.lock().clone();
             if let Some(test) = &mut self.smoke_test {
@@ -848,6 +938,7 @@ impl eframe::App for GameAcceleratorApp {
                 || self.is_restoring
                 || self.action_busy
                 || self.process_refresh_busy
+                || self.priority_watcher.is_busy()
                 || self.has_restorable_changes())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -859,6 +950,7 @@ impl eframe::App for GameAcceleratorApp {
             && !self.is_restoring
             && !self.action_busy
             && !self.process_refresh_busy
+            && !self.priority_watcher.is_busy()
         {
             if self.has_restorable_changes() {
                 self.restore_boost();
@@ -1124,7 +1216,7 @@ mod tests {
     fn idle_app() -> GameAcceleratorApp {
         GameAcceleratorApp {
             current_page: Page::Dashboard,
-            stats: Arc::new(Mutex::new(SystemStats::default())),
+            stats: Arc::new(Mutex::new(Arc::new(SystemStats::default()))),
             config: AppConfig {
                 enable_game_mode: false,
                 enable_high_perf_power: false,
@@ -1169,6 +1261,8 @@ mod tests {
             game_scan_initialized: false,
             game_scan_generation: 0,
             boost_channel: Arc::new(Mutex::new(None)),
+            priority_watcher: priority_watch::PriorityWatcher::new(),
+            priority_watch_busy: false,
             action_channel: Arc::new(Mutex::new(None)),
             location_channel: Arc::new(Mutex::new(None)),
             location_busy: false,
@@ -1278,6 +1372,7 @@ mod tests {
             vec![crate::core::process_manager::ProcessInfo {
                 name: "chrome.exe".to_string(),
                 pid: 10,
+                start_time: 1_234,
                 cpu_usage: 0.0,
                 memory_mb: 100,
                 is_protected: false,
@@ -1291,6 +1386,7 @@ mod tests {
         app.poll_processes();
         assert!(app.process_list[0].is_whitelisted);
         assert!(app.process_list[0].is_blacklisted);
+        assert_eq!(app.process_list[0].start_time, 1_234);
     }
 
     #[test]
@@ -1408,6 +1504,7 @@ mod tests {
         ProcessInfo {
             name: name.to_string(),
             pid,
+            start_time: 0,
             cpu_usage: 0.0,
             memory_mb: 0,
             is_whitelisted: false,
@@ -1543,6 +1640,7 @@ mod process_policy_tests {
         ProcessInfo {
             name: "chrome.exe".to_string(),
             pid: 10,
+            start_time: 0,
             cpu_usage: 0.0,
             memory_mb: 100,
             is_whitelisted: false,

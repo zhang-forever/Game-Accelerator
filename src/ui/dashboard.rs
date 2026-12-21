@@ -42,57 +42,18 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
 
 /// Whether the selected game, or any alias recognized by its preset, is running.
 fn is_selected_game_running(selected_game: &str, running_names: &HashSet<String>) -> bool {
-    let normalized = normalize_exe_name(selected_game);
-    if running_names.contains(&normalized) {
-        return true;
-    }
-    KNOWN_GAMES
-        .iter()
-        .find(|preset| preset.matches_exe(selected_game))
-        .is_some_and(|preset| running_names.iter().any(|name| preset.matches_exe(name)))
+    crate::core::process_manager::selected_game_is_running(selected_game, running_names)
 }
 
 fn session_card(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mut egui::Ui) {
     let p = theme::current(ui.ctx());
     let active = app.session_active();
-    let busy = app.is_boosting || app.is_restoring || app.action_busy || app.process_refresh_busy;
+    let busy = app.is_boosting
+        || app.is_restoring
+        || app.action_busy
+        || app.process_refresh_busy
+        || app.priority_watch_busy;
     let width = ui.available_width();
-    let selected_game = app.config.selected_game.clone().unwrap_or_default();
-    let mut pills: Vec<(String, String, Option<String>, bool)> = Vec::new();
-    for preset in KNOWN_GAMES.iter().filter(|preset| preset.is_competitive) {
-        let detected_path = app
-            .detected_games
-            .iter()
-            .find(|game| game.id == preset.id)
-            .map(|game| game.exe_path.display().to_string());
-        pills.push((
-            preset.display_name.to_string(),
-            preset.exe_name.to_string(),
-            detected_path,
-            preset.matches_exe(&selected_game),
-        ));
-    }
-    for game in &app.detected_games {
-        if pills.len() >= MAX_HERO_GAME_PILLS {
-            break;
-        }
-        if KNOWN_GAMES
-            .iter()
-            .any(|preset| preset.is_competitive && preset.id == game.id)
-        {
-            continue;
-        }
-        let exe_key = normalize_exe_name(&game.exe_name);
-        let selected_file = normalize_exe_name(&selected_game);
-        let selected = selected_file == exe_key
-            || selected_file == normalize_exe_name(&game.exe_path.to_string_lossy());
-        pills.push((
-            game.display_name.clone(),
-            game.exe_name.clone(),
-            Some(game.exe_path.display().to_string()),
-            selected,
-        ));
-    }
     let response = theme::card_frame(ui).show(ui, |ui| {
         ui.set_min_width((width - 32.0).max(10.0));
         ui.horizontal(|ui| {
@@ -168,23 +129,61 @@ fn session_card(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mut egui
                 );
                 ui.add_space(2.0);
                 ui.horizontal_wrapped(|ui| {
-                    for (name, exe, detected_path, selected) in &pills {
+                    let selected_game = app.config.selected_game.as_deref().unwrap_or_default();
+                    let selected_file = normalize_exe_name(selected_game);
+                    let mut pill_count = 0usize;
+                    let mut clicked_exe: Option<String> = None;
+                    for preset in KNOWN_GAMES.iter().filter(|preset| preset.is_competitive) {
+                        let detected = app.detected_games.iter().find(|game| game.id == preset.id);
+                        let selected = preset.matches_exe(selected_game);
                         let response = preset_pill(
                             ui,
-                            name,
-                            *selected,
+                            preset.display_name,
+                            selected,
                             !busy && !active,
-                            detected_path.is_some(),
+                            detected.is_some(),
                         );
-                        let response = if let Some(path) = detected_path {
-                            response.on_hover_text(format!("已检测到安装路径：{path}"))
+                        let response = if let Some(game) = detected {
+                            response.on_hover_ui(|ui| {
+                                ui.set_max_width(ui.spacing().tooltip_width);
+                                ui.label(format!("已检测到安装路径：{}", game.exe_path.display()));
+                            })
                         } else {
                             response
                         };
-                        if response.clicked() && !*selected {
-                            app.config.select_competitive_game(exe);
-                            app.save_config();
+                        if response.clicked() && !selected {
+                            clicked_exe.get_or_insert_with(|| preset.exe_name.to_string());
                         }
+                        pill_count += 1;
+                    }
+                    for game in &app.detected_games {
+                        if pill_count >= MAX_HERO_GAME_PILLS {
+                            break;
+                        }
+                        if KNOWN_GAMES
+                            .iter()
+                            .any(|preset| preset.is_competitive && preset.id == game.id)
+                        {
+                            continue;
+                        }
+                        let exe_key = normalize_exe_name(&game.exe_name);
+                        let selected = selected_file == exe_key
+                            || selected_file
+                                == normalize_exe_name(&game.exe_path.to_string_lossy());
+                        let response =
+                            preset_pill(ui, &game.display_name, selected, !busy && !active, true);
+                        let response = response.on_hover_ui(|ui| {
+                            ui.set_max_width(ui.spacing().tooltip_width);
+                            ui.label(format!("已检测到安装路径：{}", game.exe_path.display()));
+                        });
+                        if response.clicked() && !selected {
+                            clicked_exe.get_or_insert_with(|| game.exe_name.clone());
+                        }
+                        pill_count += 1;
+                    }
+                    if let Some(exe) = clicked_exe {
+                        app.config.select_competitive_game(&exe);
+                        app.save_config();
                     }
                 });
                 ui.add_space(2.0);
@@ -199,6 +198,7 @@ fn session_card(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mut egui
                     for (enabled, label) in [
                         (app.config.enable_high_perf_power, "高性能电源"),
                         (app.config.enable_game_mode, "游戏模式"),
+                        (app.config.set_high_priority, "游戏优先级"),
                         (app.config.kill_background_processes, cleanup.as_str()),
                     ] {
                         summary_item(ui, label, enabled);
@@ -347,11 +347,30 @@ fn preset_pill(
 
 fn metric_row(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mut egui::Ui) {
     ui.columns(4, |cols| {
+        let frequency = stats
+            .cpu_frequency_mhz
+            .map(|mhz| format!(" · {}", format_cpu_frequency(mhz)))
+            .unwrap_or_default();
+        let mut cpu_detail = format!(
+            "{} 核心 · {} 线程{}",
+            stats.cpu_cores, stats.cpu_threads, frequency
+        );
+        let mut cpu_extra: Vec<String> = Vec::new();
+        if let Some(power) = stats.cpu_power_w {
+            cpu_extra.push(format!("{power:.0} W"));
+        }
+        if let Some(temperature) = stats.cpu_temperature_c {
+            cpu_extra.push(format!("热区 {temperature:.0}°C"));
+        }
+        if !cpu_extra.is_empty() {
+            cpu_detail.push('\n');
+            cpu_detail.push_str(&cpu_extra.join(" · "));
+        }
         let _ = widgets::metric_card(
             &mut cols[0],
             "CPU",
             &format!("{:.0}%", stats.cpu_usage_total),
-            &format!("{} 核心 · {} 线程", stats.cpu_cores, stats.cpu_threads),
+            &cpu_detail,
             Some(stats.cpu_usage_total),
             Icon::Cpu,
         );
@@ -374,8 +393,8 @@ fn metric_row(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mut egui::
             } else {
                 "—".to_string()
             },
-            &if stats.gpu_available && stats.gpu_temp > 0.0 {
-                format!("{:.0}°C · NVIDIA", stats.gpu_temp)
+            &if stats.gpu_temp > 0.0 {
+                format!("{:.0}°C", stats.gpu_temp)
             } else {
                 "暂无温度读数".to_string()
             },
@@ -702,6 +721,14 @@ fn compact_gpu_name(name: &str) -> &str {
     name.strip_prefix("NVIDIA GeForce ").unwrap_or(name)
 }
 
+fn format_cpu_frequency(mhz: f32) -> String {
+    if mhz >= 1000.0 {
+        format!("{:.2} GHz", mhz / 1000.0)
+    } else {
+        format!("{mhz:.0} MHz")
+    }
+}
+
 fn system_status_card(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mut egui::Ui) {
     let p = theme::current(ui.ctx());
     let width = ui.available_width();
@@ -711,10 +738,12 @@ fn system_status_card(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mu
         widgets::section_header(ui, "内存与显卡状态");
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                egui::RichText::new(if stats.gpu_name.is_empty() {
-                    "等待显卡信息"
-                } else if width < 340.0 {
+                egui::RichText::new(if width < 340.0 && !stats.gpu_name.is_empty() {
                     compact_gpu_name(&stats.gpu_name)
+                } else if stats.gpu_name.is_empty() && (stats.gpu_detected || stats.gpu_available) {
+                    "显卡（未识别型号）"
+                } else if stats.gpu_name.is_empty() {
+                    "等待显卡信息"
                 } else {
                     &stats.gpu_name
                 })
@@ -762,7 +791,7 @@ fn system_status_card(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mu
             .color(p.text_dim),
         );
         ui.add_space(1.0);
-        if stats.gpu_available && stats.gpu_mem_total_mb > 0 {
+        if stats.gpu_mem_total_mb > 0 {
             let vram = stats.gpu_mem_used_mb as f32 / stats.gpu_mem_total_mb as f32 * 100.0;
             widgets::gauge_row(ui, "显存", vram);
             ui.label(
@@ -772,6 +801,12 @@ fn system_status_card(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mu
                 ))
                 .size(10.5)
                 .color(p.text_dim),
+            );
+        } else if stats.gpu_detected || stats.gpu_available {
+            ui.label(
+                egui::RichText::new("暂无显存读数")
+                    .size(11.5)
+                    .color(p.text_secondary),
             );
         } else {
             ui.label(

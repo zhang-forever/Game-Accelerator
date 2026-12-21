@@ -1,6 +1,7 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+pub use crate::core::process_snapshot::{get_process_list, ProcessInfo};
 
 /// Hard protection takes precedence over every user blacklist and UI action.
 const SYSTEM_PROCESSES: &[&str] = &[
@@ -164,28 +165,41 @@ pub fn matches_process_name(name: &str, names: &HashSet<String>) -> bool {
         .any(|candidate| normalize_exe_name(candidate) == name)
 }
 
+/// Whether the selected game, or a preset alias for it, is in the sampled set
+/// of running process names.
+pub fn selected_game_is_running(selected_game: &str, running_names: &HashSet<String>) -> bool {
+    let normalized = normalize_exe_name(selected_game);
+    if running_names.contains(&normalized) {
+        return true;
+    }
+    crate::core::game_scanner::KNOWN_GAMES
+        .iter()
+        .find(|preset| preset.matches_exe(selected_game))
+        .is_some_and(|preset| running_names.iter().any(|name| preset.matches_exe(name)))
+}
+
 /// Manual requests are checked against the configuration at confirmation time,
 /// rather than trusting protection badges copied when the dialog was opened.
 pub fn close_selected_processes(
-    processes: impl IntoIterator<Item = (u32, String)>,
+    processes: impl IntoIterator<Item = (u32, String, u64)>,
     whitelist: &HashSet<String>,
 ) -> ProcessCloseReport {
     close_selected_processes_with(processes, whitelist, kill_process_by_pid)
 }
 
 fn close_selected_processes_with(
-    processes: impl IntoIterator<Item = (u32, String)>,
+    processes: impl IntoIterator<Item = (u32, String, u64)>,
     whitelist: &HashSet<String>,
-    mut close: impl FnMut(u32, &str) -> Result<(), String>,
+    mut close: impl FnMut(u32, &str, u64) -> Result<(), String>,
 ) -> ProcessCloseReport {
     let mut report = ProcessCloseReport::default();
-    for (pid, name) in processes {
+    for (pid, name, start_time) in processes {
         let result = if pid == 0 || pid == std::process::id() || is_protected_process(&name) {
             Err("受保护进程，已保留".to_string())
         } else if matches_process_name(&name, whitelist) {
             Err("白名单进程，已保留".to_string())
         } else {
-            close(pid, &name)
+            close(pid, &name, start_time)
         };
         match result {
             Ok(()) => report.closed += 1,
@@ -225,7 +239,12 @@ pub fn is_protected_process(name: &str) -> bool {
         || normalize_exe_name(name).starts_with("sguard")
 }
 
-fn validate_process_identity(expected: &str, current: &str) -> Result<(), String> {
+fn validate_process_identity(
+    expected: &str,
+    current: &str,
+    expected_start_time: u64,
+    current_start_time: u64,
+) -> Result<(), String> {
     if is_protected_process(expected) || is_protected_process(current) {
         return Err(format!(
             "{current} 属于受保护的系统、游戏、反作弊或语音进程，已阻止操作"
@@ -233,6 +252,9 @@ fn validate_process_identity(expected: &str, current: &str) -> Result<(), String
     }
     if normalize_exe_name(expected) != normalize_exe_name(current) {
         return Err("进程身份已改变，请刷新进程列表后重试".to_string());
+    }
+    if expected_start_time != current_start_time {
+        return Err("进程启动时间已变化（PID 可能被复用），请刷新进程列表后重试".to_string());
     }
     Ok(())
 }
@@ -253,9 +275,13 @@ pub fn kill_background_processes(
     let mut sys = System::new();
     sys.refresh_processes_specifics(ProcessesToUpdate::All, ProcessRefreshKind::new());
     close_matching_processes_with(
-        sys.processes()
-            .iter()
-            .map(|(pid, process)| (pid.as_u32(), process.name().to_string_lossy().into_owned())),
+        sys.processes().iter().map(|(pid, process)| {
+            (
+                pid.as_u32(),
+                process.name().to_string_lossy().into_owned(),
+                process.start_time(),
+            )
+        }),
         blacklist,
         whitelist,
         kill_process_by_pid,
@@ -265,18 +291,18 @@ pub fn kill_background_processes(
 /// Selection and reporting can be tested without opening or terminating a
 /// process. Production still performs the existing identity checks at close.
 fn close_matching_processes_with(
-    processes: impl IntoIterator<Item = (u32, String)>,
+    processes: impl IntoIterator<Item = (u32, String, u64)>,
     blacklist: &HashSet<String>,
     whitelist: &HashSet<String>,
-    mut close: impl FnMut(u32, &str) -> Result<(), String>,
+    mut close: impl FnMut(u32, &str, u64) -> Result<(), String>,
 ) -> ProcessCloseReport {
     let blacklist: HashSet<String> = blacklist.iter().map(|n| normalize_exe_name(n)).collect();
     let whitelist: HashSet<String> = whitelist.iter().map(|n| normalize_exe_name(n)).collect();
     let mut report = ProcessCloseReport::default();
-    for (pid, process_name) in processes {
+    for (pid, process_name, start_time) in processes {
         let name = normalize_exe_name(&process_name);
         if !is_protected_process(&name) && blacklist.contains(&name) && !whitelist.contains(&name) {
-            match close(pid, &name) {
+            match close(pid, &name, start_time) {
                 Ok(()) => report.closed += 1,
                 Err(error) => report.failures.push(format!("{name} (PID {pid})：{error}")),
             }
@@ -287,7 +313,7 @@ fn close_matching_processes_with(
 
 /// Resolve the PID again, then verify the image on the same native handle used
 /// to terminate it. A stale UI row must never authorize killing a reused PID.
-pub fn kill_process_by_pid(pid: u32, name: &str) -> Result<(), String> {
+pub fn kill_process_by_pid(pid: u32, name: &str, start_time: u64) -> Result<(), String> {
     if pid == 0 || pid == std::process::id() || is_protected_process(name) {
         return Err(format!("{name} 是受保护进程，已阻止关闭"));
     }
@@ -299,7 +325,13 @@ pub fn kill_process_by_pid(pid: u32, name: &str) -> Result<(), String> {
     let process = sys
         .process(Pid::from_u32(pid))
         .ok_or_else(|| format!("进程 {name} (PID {pid}) 已不存在"))?;
-    validate_process_identity(name, &process.name().to_string_lossy())?;
+    let current_start_time = process.start_time();
+    validate_process_identity(
+        name,
+        &process.name().to_string_lossy(),
+        start_time,
+        current_start_time,
+    )?;
 
     #[cfg(windows)]
     {
@@ -322,7 +354,15 @@ pub fn kill_process_by_pid(pid: u32, name: &str) -> Result<(), String> {
                 ));
             }
             let result = process_image_name(handle)
-                .and_then(|current| validate_process_identity(name, &current))
+                .and_then(|current| {
+                    let creation = process_creation_time(handle)?;
+                    validate_process_identity(
+                        name,
+                        &current,
+                        start_time,
+                        filetime_to_unix_seconds(creation),
+                    )
+                })
                 .and_then(|_| {
                     if TerminateProcess(handle, 1) != 0 {
                         Ok(())
@@ -344,7 +384,7 @@ pub fn kill_process_by_pid(pid: u32, name: &str) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-unsafe fn process_image_name(
+pub(crate) unsafe fn process_image_name(
     handle: windows_sys::Win32::Foundation::HANDLE,
 ) -> Result<String, String> {
     use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
@@ -361,163 +401,48 @@ unsafe fn process_image_name(
     )))
 }
 
-/// Scale sysinfo's per-core sum into the 0-100% task-manager representation.
-fn normalize_cpu_usage(raw_cpu: f32, logical_cores: usize) -> f32 {
-    if !raw_cpu.is_finite() {
-        return 0.0;
-    }
-    (raw_cpu / logical_cores.max(1) as f32).clamp(0.0, 100.0)
+/// Convert a Win32 FILETIME (100 ns ticks since 1601-01-01) into the Unix
+/// second timestamp used by `sysinfo::Process::start_time`.
+pub(crate) fn filetime_to_unix_seconds(filetime: u64) -> u64 {
+    const TICKS_PER_SECOND: u64 = 10_000_000;
+    const SECONDS_TO_UNIX_EPOCH: u64 = 11_644_473_600;
+    (filetime / TICKS_PER_SECOND).saturating_sub(SECONDS_TO_UNIX_EPOCH)
 }
 
-/// Convert cumulative byte deltas into KiB/s. A process absent from the first
-/// sample reports lifetime counters, so its first sighting is zeroed.
-fn disk_rates_for_process(
-    is_known_pid: bool,
-    read_bytes: u64,
-    written_bytes: u64,
-    elapsed_secs: f32,
-) -> (f32, f32) {
-    if !is_known_pid || !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
-        return (0.0, 0.0);
-    }
-    (
-        (read_bytes as f32 / 1024.0) / elapsed_secs,
-        (written_bytes as f32 / 1024.0) / elapsed_secs,
-    )
-}
-
-fn is_known_process(initial_processes: &HashSet<(Pid, u64)>, pid: Pid, start_time: u64) -> bool {
-    initial_processes.contains(&(pid, start_time))
-}
-
-pub fn get_process_list() -> Vec<ProcessInfo> {
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        ProcessRefreshKind::new().with_cpu().with_disk_usage(),
-    );
-    let initial_pids: HashSet<(Pid, u64)> = sys
-        .processes()
-        .iter()
-        .map(|(pid, process)| (*pid, process.start_time()))
-        .collect();
-    let logical_cores = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1);
-    let started = std::time::Instant::now();
-    // Process CPU and disk counters need two samples; the UI calls this on a
-    // worker.
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        ProcessRefreshKind::new()
-            .with_cpu()
-            .with_memory()
-            .with_disk_usage()
-            .with_exe(UpdateKind::OnlyIfNotSet),
-    );
-    let elapsed = started.elapsed().as_secs_f32().max(0.05);
-    let mut processes: Vec<ProcessInfo> = sys
-        .processes()
-        .iter()
-        .map(|(pid, process)| {
-            let name = process.name().to_string_lossy().into_owned();
-            let usage = process.disk_usage();
-            let (disk_read_kib_s, disk_write_kib_s) = disk_rates_for_process(
-                is_known_process(&initial_pids, *pid, process.start_time()),
-                usage.read_bytes,
-                usage.written_bytes,
-                elapsed,
-            );
-            ProcessInfo {
-                is_protected: is_protected_process(&name) || pid.as_u32() == std::process::id(),
-                name,
-                pid: pid.as_u32(),
-                cpu_usage: normalize_cpu_usage(process.cpu_usage(), logical_cores),
-                memory_mb: process.memory() / 1024 / 1024,
-                parent_pid: process.parent().map(Pid::as_u32),
-                exe_path: process.exe().map(Path::to_path_buf),
-                disk_read_kib_s,
-                disk_write_kib_s,
-            }
-        })
-        .collect();
-    processes.sort_by_key(|process| std::cmp::Reverse(process.memory_mb));
-    processes
-}
-
-#[derive(Clone, Debug)]
-pub struct ProcessInfo {
-    pub name: String,
-    pub pid: u32,
-    pub cpu_usage: f32,
-    pub memory_mb: u64,
-    pub is_protected: bool,
-    pub parent_pid: Option<u32>,
-    pub exe_path: Option<PathBuf>,
-    pub disk_read_kib_s: f32,
-    pub disk_write_kib_s: f32,
-}
-
-/// Convert a canonicalized Windows path into the ordinary drive or UNC form
-/// that Explorer accepts on its command line.
-fn strip_extended_path_prefix(path: &Path) -> PathBuf {
-    let text = path.to_string_lossy();
-    let Some(rest) = text.strip_prefix(r"\\?\") else {
-        return path.to_path_buf();
+/// Read the process creation time as a Win32 FILETIME packed into `u64`.
+///
+/// SAFETY: `handle` must be a valid process handle opened with query access.
+#[cfg(windows)]
+pub(crate) unsafe fn process_creation_time(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<u64, String> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
     };
-    if rest
-        .get(..4)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC\\"))
-    {
-        return PathBuf::from(format!(r"\\{}", &rest[4..]));
+    let mut exit = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut kernel = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut user = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: `handle` is an open process handle with query access and all
+    // out-parameters reference initialized local FILETIME values.
+    if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) == 0 {
+        return Err(format!(
+            "无法读取进程创建时间：{}",
+            std::io::Error::last_os_error()
+        ));
     }
-    PathBuf::from(rest)
-}
-
-/// Format the Explorer command-line argument that selects a file. Explorer
-/// requires the `/select,` switch to stay unquoted while the path is quoted.
-fn format_explorer_select_arg(path: &Path) -> Result<String, String> {
-    let display = path
-        .to_str()
-        .ok_or_else(|| "无法打开文件位置：程序路径包含无法识别的字符".to_string())?;
-    if display.contains(['"', '\0', '\r', '\n']) {
-        return Err("无法打开文件位置：程序路径包含无效字符".to_string());
-    }
-    Ok(format!("/select,\"{display}\""))
-}
-
-/// Open Explorer with the executable selected. Validation happens before
-/// canonicalizing so missing or relative paths never reach the shell.
-pub fn open_process_location(exe_path: &Path) -> Result<(), String> {
-    if !exe_path.is_absolute() || !exe_path.is_file() {
-        return Err("无法定位程序文件：路径不存在或不是可执行文件".to_string());
-    }
-    let canonical = exe_path
-        .canonicalize()
-        .map_err(|error| format!("无法确认程序位置：{error}"))?;
-    if !canonical.is_file() {
-        return Err("无法定位程序文件：目标不是文件".to_string());
-    }
-    let display_path = strip_extended_path_prefix(&canonical);
-    let arg = format_explorer_select_arg(&display_path)?;
-    let explorer = std::env::var_os("SystemRoot")
-        .map(|root| PathBuf::from(root).join("explorer.exe"))
-        .unwrap_or_else(|| PathBuf::from("explorer.exe"));
-    let mut command = std::process::Command::new(explorer);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.raw_arg(arg);
-    }
-    #[cfg(not(windows))]
-    {
-        command.arg(arg);
-    }
-    command
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("无法打开文件位置：{error}"))
+    Ok(u64::from(creation.dwLowDateTime) | (u64::from(creation.dwHighDateTime) << 32))
 }
 
 #[cfg(test)]
@@ -530,12 +455,16 @@ mod tests {
 
     #[test]
     fn manual_close_rechecks_changed_whitelist_and_preserves_partial_results() {
-        let pending = [(10, "CHROME.EXE"), (11, "notepad.exe"), (12, "firefox.exe")]
-            .map(|(pid, name)| (pid, name.to_string()));
+        let pending = [
+            (10, "CHROME.EXE", 1_000),
+            (11, "notepad.exe", 2_000),
+            (12, "firefox.exe", 3_000),
+        ]
+        .map(|(pid, name, start_time)| (pid, name.to_string(), start_time));
         // The dialog was opened before the whitelist changed.
         let whitelist = names(&[r#" "C:\Browser\chrome.exe" "#]);
         let mut attempted = Vec::new();
-        let report = close_selected_processes_with(pending, &whitelist, |pid, _| {
+        let report = close_selected_processes_with(pending, &whitelist, |pid, _, _| {
             attempted.push(pid);
             if pid == 12 {
                 Err("access denied".to_string())
@@ -554,15 +483,15 @@ mod tests {
     fn manual_close_never_calls_native_path_for_protected_processes() {
         let report = close_selected_processes_with(
             [
-                (0, "unknown.exe"),
-                (std::process::id(), "renamed.exe"),
-                (10, "MsMpEng.exe"),
-                (11, "Discord.exe"),
-                (12, "VALORANT.exe"),
+                (0, "unknown.exe", 1),
+                (std::process::id(), "renamed.exe", 2),
+                (10, "MsMpEng.exe", 3),
+                (11, "Discord.exe", 4),
+                (12, "VALORANT.exe", 5),
             ]
-            .map(|(pid, name)| (pid, name.to_string())),
+            .map(|(pid, name, start_time)| (pid, name.to_string(), start_time)),
             &HashSet::new(),
-            |_, _| panic!("protected requests must not reach the native close path"),
+            |_, _, _| panic!("protected requests must not reach the native close path"),
         );
         assert_eq!(report.closed, 0);
         assert_eq!(report.failures.len(), 5);
@@ -581,11 +510,15 @@ mod tests {
     fn partial_batch_retains_closed_count_and_each_failure_with_pid() {
         let mut attempted = Vec::new();
         let report = close_matching_processes_with(
-            [(10, "chrome.exe"), (11, "notepad.exe"), (12, "firefox.exe")]
-                .map(|(pid, name)| (pid, name.to_string())),
+            [
+                (10, "chrome.exe", 1_000),
+                (11, "notepad.exe", 2_000),
+                (12, "firefox.exe", 3_000),
+            ]
+            .map(|(pid, name, start_time)| (pid, name.to_string(), start_time)),
             &names(&["chrome.exe", "notepad.exe", "firefox.exe"]),
             &HashSet::new(),
-            |pid, _| {
+            |pid, _, _| {
                 attempted.push(pid);
                 match pid {
                     10 => Err("access denied".to_string()),
@@ -610,14 +543,14 @@ mod tests {
         let mut attempted = Vec::new();
         let report = close_matching_processes_with(
             [
-                (10, "CHROME.EXE"),
-                (11, "notepad.exe"),
-                (12, "Discord.exe"),
-                (13, "MsMpEng.exe"),
-                (14, "VALORANT-Win64-Shipping.exe"),
-                (15, "unlisted.exe"),
+                (10, "CHROME.EXE", 1_000),
+                (11, "notepad.exe", 2_000),
+                (12, "Discord.exe", 3_000),
+                (13, "MsMpEng.exe", 4_000),
+                (14, "VALORANT-Win64-Shipping.exe", 5_000),
+                (15, "unlisted.exe", 6_000),
             ]
-            .map(|(pid, name)| (pid, name.to_string())),
+            .map(|(pid, name, start_time)| (pid, name.to_string(), start_time)),
             &names(&[
                 r"C:\Browser\chrome.exe",
                 "NOTEPAD.EXE",
@@ -626,7 +559,7 @@ mod tests {
                 "VALORANT-Win64-Shipping.exe",
             ]),
             &names(&[r"C:\Windows\notepad.exe"]),
-            |pid, name| {
+            |pid, name, _| {
                 attempted.push((pid, name.to_string()));
                 Ok(())
             },
@@ -639,10 +572,10 @@ mod tests {
     #[test]
     fn empty_blacklist_never_attempts_to_close_processes() {
         let report = close_matching_processes_with(
-            [(10, "chrome.exe".to_string())],
+            [(10, "chrome.exe".to_string(), 1_000)],
             &HashSet::new(),
             &HashSet::new(),
-            |_, _| panic!("an empty blacklist cannot authorize a close"),
+            |_, _, _| panic!("an empty blacklist cannot authorize a close"),
         );
         assert_eq!(report, ProcessCloseReport::default());
     }
@@ -694,139 +627,79 @@ mod tests {
 
     #[test]
     fn stale_row_cannot_authorize_different_or_protected_image() {
-        assert!(validate_process_identity("chrome.exe", "msmpeng.exe").is_err());
-        assert!(validate_process_identity("chrome.exe", "notepad.exe").is_err());
-        assert!(validate_process_identity("VALORANT.exe", "valorant.exe").is_err());
-        assert!(validate_process_identity("chrome.exe", r"C:\Browser\CHROME.EXE").is_ok());
+        assert!(validate_process_identity("chrome.exe", "msmpeng.exe", 10, 10).is_err());
+        assert!(validate_process_identity("chrome.exe", "notepad.exe", 10, 10).is_err());
+        assert!(validate_process_identity("VALORANT.exe", "valorant.exe", 10, 10).is_err());
+        assert!(validate_process_identity("chrome.exe", r"C:\Browser\CHROME.EXE", 10, 10).is_ok());
     }
 
     #[test]
-    fn open_process_location_rejects_relative_and_missing_paths() {
-        assert!(open_process_location(Path::new("relative-app.exe")).is_err());
-        let missing = std::env::temp_dir().join(format!(
-            "missing-game-accelerator-location-{}.exe",
-            std::process::id()
+    fn stale_row_reused_pid_with_changed_start_time_is_refused() {
+        let error = validate_process_identity("chrome.exe", "chrome.exe", 1_000, 2_000)
+            .expect_err("a reused PID with a new start time must be refused");
+        assert!(error.contains("启动时间"));
+        assert!(validate_process_identity("chrome.exe", "chrome.exe", 2_000, 2_000).is_ok());
+    }
+
+    #[test]
+    fn close_paths_forward_start_time_for_identity_checks() {
+        let mut selected = Vec::new();
+        let report = close_selected_processes_with(
+            [
+                (10, "chrome.exe".to_string(), 1_000),
+                (11, "notepad.exe".to_string(), 2_000),
+            ],
+            &HashSet::new(),
+            |pid, _, start_time| {
+                selected.push((pid, start_time));
+                Ok(())
+            },
+        );
+        assert_eq!(selected, [(10, 1_000), (11, 2_000)]);
+        assert_eq!(report.closed, 2);
+
+        let mut matched = Vec::new();
+        let report = close_matching_processes_with(
+            [
+                (10, "chrome.exe".to_string(), 1_000),
+                (11, "notepad.exe".to_string(), 2_000),
+            ],
+            &names(&["chrome.exe", "notepad.exe"]),
+            &HashSet::new(),
+            |pid, _, start_time| {
+                matched.push((pid, start_time));
+                Ok(())
+            },
+        );
+        assert_eq!(matched, [(10, 1_000), (11, 2_000)]);
+        assert_eq!(report.closed, 2);
+    }
+
+    #[test]
+    fn selected_game_running_matches_names_paths_and_aliases() {
+        let running = names(&["crossfire_x64.exe", "League of Legends.exe"]);
+        assert!(selected_game_is_running("crossfire.exe", &running));
+        assert!(selected_game_is_running(
+            r"D:\Games\CF\crossfire.exe",
+            &running
         ));
-        assert!(open_process_location(&missing).is_err());
+        assert!(selected_game_is_running("League of Legends.exe", &running));
+        assert!(!selected_game_is_running("cs2.exe", &running));
+        assert!(!selected_game_is_running("", &running));
+        assert!(!selected_game_is_running(
+            "valorant-win64-shipping.exe",
+            &names(&["notepad.exe"])
+        ));
     }
 
     #[test]
-    fn explorer_location_strips_extended_path_prefixes() {
+    fn filetime_conversion_matches_sysinfo_unix_seconds() {
+        const UNIX_EPOCH_FILETIME: u64 = 11_644_473_600 * 10_000_000;
+        assert_eq!(filetime_to_unix_seconds(UNIX_EPOCH_FILETIME), 0);
         assert_eq!(
-            strip_extended_path_prefix(Path::new(r"\\?\C:\Apps\Game.exe")),
-            PathBuf::from(r"C:\Apps\Game.exe")
+            filetime_to_unix_seconds(UNIX_EPOCH_FILETIME + 1_700_000_000 * 10_000_000 + 9_999_999),
+            1_700_000_000
         );
-        assert_eq!(
-            strip_extended_path_prefix(Path::new(r"\\?\UNC\server\share\Game.exe")),
-            PathBuf::from(r"\\server\share\Game.exe")
-        );
-        assert_eq!(
-            strip_extended_path_prefix(Path::new(r"\\?\unc\server\share\Game.exe")),
-            PathBuf::from(r"\\server\share\Game.exe")
-        );
-        assert_eq!(
-            strip_extended_path_prefix(Path::new(r"C:\Apps\Game.exe")),
-            PathBuf::from(r"C:\Apps\Game.exe")
-        );
-        assert_eq!(
-            strip_extended_path_prefix(Path::new(r"\\?\中文\app.exe")),
-            PathBuf::from(r"中文\app.exe")
-        );
-    }
-
-    #[test]
-    fn cpu_usage_is_normalized_by_logical_core_count() {
-        assert_eq!(normalize_cpu_usage(400.0, 8), 50.0);
-        assert_eq!(normalize_cpu_usage(800.0, 8), 100.0);
-        assert_eq!(normalize_cpu_usage(1600.0, 8), 100.0);
-        assert_eq!(normalize_cpu_usage(12.0, 1), 12.0);
-        assert_eq!(normalize_cpu_usage(12.0, 0), 12.0);
-        assert_eq!(normalize_cpu_usage(150.0, 0), 100.0);
-        assert_eq!(normalize_cpu_usage(-25.0, 4), 0.0);
-        assert_eq!(normalize_cpu_usage(f32::NAN, 4), 0.0);
-        assert_eq!(normalize_cpu_usage(f32::INFINITY, 4), 0.0);
-        assert_eq!(normalize_cpu_usage(f32::NEG_INFINITY, 4), 0.0);
-    }
-
-    #[test]
-    fn disk_rates_skip_new_pids_and_divide_known_pids() {
-        assert_eq!(
-            disk_rates_for_process(false, 10_240, 20_480, 0.5),
-            (0.0, 0.0)
-        );
-        assert_eq!(
-            disk_rates_for_process(true, 10_240, 20_480, 0.5),
-            (20.0, 40.0)
-        );
-        assert_eq!(disk_rates_for_process(true, 1024, 2048, 1.0), (1.0, 2.0));
-        assert_eq!(disk_rates_for_process(true, 1024, 2048, 0.0), (0.0, 0.0));
-        assert_eq!(
-            disk_rates_for_process(true, 1024, 2048, f32::NAN),
-            (0.0, 0.0)
-        );
-    }
-
-    #[test]
-    fn pid_reuse_with_new_start_time_is_treated_as_unknown() {
-        let pid = Pid::from_u32(42);
-        let initial = HashSet::from([(pid, 1_000)]);
-        assert!(is_known_process(&initial, pid, 1_000));
-        assert!(!is_known_process(&initial, pid, 2_000));
-    }
-
-    #[test]
-    fn process_list_includes_current_process_with_name_and_exe_path() {
-        let processes = get_process_list();
-        let current_pid = std::process::id();
-        let current = processes
-            .iter()
-            .find(|process| process.pid == current_pid)
-            .expect("current process must be present in the process list");
-        assert!(!current.name.is_empty());
-        assert!(current.exe_path.is_some());
-        assert!(processes.iter().any(|process| process.memory_mb > 0));
-    }
-
-    #[test]
-    fn sparse_refresh_populates_current_process_name() {
-        let pid = Pid::from_u32(std::process::id());
-        let mut sys = System::new();
-        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), ProcessRefreshKind::new());
-        let process = sys.process(pid).expect("current process must be present");
-        assert!(!process.name().is_empty());
-        assert!(process.start_time() > 0);
-        let current_name = std::env::current_exe()
-            .expect("current executable path")
-            .file_name()
-            .expect("current executable file name")
-            .to_string_lossy()
-            .to_lowercase();
-        assert_eq!(
-            process.name().to_string_lossy().to_lowercase(),
-            current_name
-        );
-    }
-
-    #[test]
-    fn explorer_select_argument_keeps_switch_unquoted_and_path_quoted() {
-        assert_eq!(
-            format_explorer_select_arg(Path::new(r"C:\Program Files (x86)\App\app.exe")),
-            Ok(r#"/select,"C:\Program Files (x86)\App\app.exe""#.to_string())
-        );
-        assert_eq!(
-            format_explorer_select_arg(Path::new(r"C:\Apps, Tools\app.exe")),
-            Ok(r#"/select,"C:\Apps, Tools\app.exe""#.to_string())
-        );
-        for invalid in [
-            r#"C:\Apps\bad"name.exe"#,
-            "C:\\Apps\\line\nbreak.exe",
-            "C:\\Apps\\carriage\rreturn.exe",
-            "C:\\Apps\\nul\0byte.exe",
-        ] {
-            assert!(
-                format_explorer_select_arg(Path::new(invalid)).is_err(),
-                "{invalid}"
-            );
-        }
+        assert_eq!(filetime_to_unix_seconds(0), 0);
     }
 }

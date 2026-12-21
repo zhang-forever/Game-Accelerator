@@ -2,15 +2,19 @@ pub mod command;
 pub mod disk_optimizer;
 pub mod elevation;
 pub mod game_mode;
+pub mod game_priority;
 pub mod game_scanner;
 pub mod gpu_manager;
 pub mod power_manager;
 pub mod process_category;
+pub mod process_location;
 pub mod process_manager;
+pub mod process_snapshot;
 pub mod startup_manager;
 pub mod win_encoding;
 
 use game_mode::RegistryValue;
+use game_priority::{PriorityBoostReport, PriorityChange};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -38,6 +42,27 @@ impl BoostResult {
                 .map(|error| format!("关闭后台进程：{error}")),
         );
     }
+
+    pub fn record_priority_report(&mut self, report: &PriorityBoostReport) {
+        if report.matched == 0 {
+            self.messages
+                .push("未检测到目标游戏进程，将在会话期间等待游戏启动后调整优先级".to_string());
+            return;
+        }
+        if !report.changes.is_empty() {
+            self.priority_boosted = true;
+            self.messages.push(format!(
+                "已提升 {} 个目标游戏进程优先级，结束会话时恢复",
+                report.changes.len()
+            ));
+        } else if report.failures.is_empty() {
+            self.messages
+                .push("目标游戏进程优先级已高于正常，无需修改".to_string());
+        }
+        for failure in &report.failures {
+            self.errors.push(format!("提升游戏优先级：{failure}"));
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -59,6 +84,7 @@ struct GameModeChange {
 pub struct BoostSession {
     power_plan: Option<PowerChange>,
     game_mode: Vec<GameModeChange>,
+    priorities: Vec<PriorityChange>,
 }
 
 trait SessionBackend {
@@ -67,6 +93,8 @@ trait SessionBackend {
     fn set_power(&mut self, guid: &str) -> Result<(), String>;
     fn read_game_mode(&mut self, name: &str) -> Result<Option<RegistryValue>, String>;
     fn write_game_mode(&mut self, name: &str, value: Option<&RegistryValue>) -> Result<(), String>;
+    fn boost_game_priority(&mut self, game: &str) -> Result<PriorityBoostReport, String>;
+    fn restore_priority(&mut self, change: &PriorityChange) -> Result<(), String>;
 }
 
 struct WindowsBackend;
@@ -87,11 +115,25 @@ impl SessionBackend for WindowsBackend {
     fn write_game_mode(&mut self, name: &str, value: Option<&RegistryValue>) -> Result<(), String> {
         game_mode::write_game_mode_value(name, value)
     }
+    fn boost_game_priority(&mut self, game: &str) -> Result<PriorityBoostReport, String> {
+        game_priority::boost_game_priority(game)
+    }
+    fn restore_priority(&mut self, change: &PriorityChange) -> Result<(), String> {
+        game_priority::restore_process_priority(change)
+    }
 }
 
 impl BoostSession {
     pub fn has_changes(&self) -> bool {
-        self.power_plan.is_some() || !self.game_mode.is_empty()
+        self.power_plan.is_some() || !self.game_mode.is_empty() || !self.priorities.is_empty()
+    }
+
+    pub fn has_priority_changes(&self) -> bool {
+        !self.priorities.is_empty()
+    }
+
+    pub fn add_priority_changes(&mut self, changes: Vec<PriorityChange>) {
+        self.priorities.extend(changes);
     }
 
     /// Return only actual errors. Successfully restored settings, settings
@@ -144,6 +186,17 @@ impl BoostSession {
                 }
             }
         });
+        self.priorities
+            .retain(|change| match backend.restore_priority(change) {
+                Ok(()) => false,
+                Err(error) => {
+                    errors.push(format!(
+                        "恢复游戏进程优先级（{}）：{error}",
+                        change.exe_name
+                    ));
+                    true
+                }
+            });
         errors
     }
 
@@ -242,10 +295,18 @@ impl BoostSession {
 }
 
 /// Apply the configured trial options and return the rollback session to the UI.
-/// Legacy memory/priority switches remain readable but cannot affect games.
+/// Legacy memory switches remain readable but cannot affect games.
 pub fn run_boost(
     config: &crate::config::AppConfig,
     game_process: Option<&str>,
+) -> (BoostResult, BoostSession) {
+    run_boost_with(config, game_process, &mut WindowsBackend)
+}
+
+fn run_boost_with(
+    config: &crate::config::AppConfig,
+    game_process: Option<&str>,
+    backend: &mut impl SessionBackend,
 ) -> (BoostResult, BoostSession) {
     let mut result = BoostResult::default();
     let mut session = BoostSession::default();
@@ -264,17 +325,25 @@ pub fn run_boost(
             .messages
             .push("已跳过全进程内存清理，避免裁剪游戏和反作弊工作集".to_string());
     }
-    let mut backend = WindowsBackend;
     if config.enable_high_perf_power {
-        session.enable_power(&mut backend, &mut result);
+        session.enable_power(backend, &mut result);
     }
     if config.enable_game_mode {
-        session.enable_game_mode(&mut backend, &mut result);
+        session.enable_game_mode(backend, &mut result);
     }
     if config.set_high_priority {
-        result
-            .messages
-            .push("已跳过自动提升优先级，游戏、语音和反作弊保持系统调度".to_string());
+        match game_process.filter(|game| !game.trim().is_empty()) {
+            Some(game) => match backend.boost_game_priority(game) {
+                Ok(report) => {
+                    session.add_priority_changes(report.changes.clone());
+                    result.record_priority_report(&report);
+                }
+                Err(error) => result.errors.push(format!("游戏进程优先级：{error}")),
+            },
+            None => result
+                .messages
+                .push("未设置目标游戏，已跳过游戏进程优先级提升".to_string()),
+        }
     }
     (result, session)
 }
@@ -294,6 +363,11 @@ mod tests {
         write_failure: Option<String>,
         power_failure: bool,
         writes: Vec<String>,
+        boosted_games: Vec<String>,
+        priority_report: PriorityBoostReport,
+        priority_boost_failure: Option<String>,
+        priority_restore_failure: Option<u32>,
+        restored_priorities: Vec<PriorityChange>,
     }
 
     impl Default for MockBackend {
@@ -305,6 +379,11 @@ mod tests {
                 write_failure: None,
                 power_failure: false,
                 writes: Vec::new(),
+                boosted_games: Vec::new(),
+                priority_report: PriorityBoostReport::default(),
+                priority_boost_failure: None,
+                priority_restore_failure: None,
+                restored_priorities: Vec::new(),
             }
         }
     }
@@ -349,6 +428,20 @@ mod tests {
             } else {
                 self.values.remove(name);
             }
+            Ok(())
+        }
+        fn boost_game_priority(&mut self, game: &str) -> Result<PriorityBoostReport, String> {
+            self.boosted_games.push(game.to_string());
+            if let Some(error) = &self.priority_boost_failure {
+                return Err(error.clone());
+            }
+            Ok(std::mem::take(&mut self.priority_report))
+        }
+        fn restore_priority(&mut self, change: &PriorityChange) -> Result<(), String> {
+            if self.priority_restore_failure == Some(change.pid) {
+                return Err("priority restore denied".to_string());
+            }
+            self.restored_priorities.push(change.clone());
             Ok(())
         }
     }
@@ -488,27 +581,127 @@ mod tests {
     }
 
     #[test]
-    fn legacy_memory_and_priority_options_cannot_affect_competitive_games() {
+    fn legacy_memory_option_is_skipped_while_priority_needs_opt_in() {
         let config = crate::config::AppConfig {
             kill_background_processes: false,
             enable_high_perf_power: false,
             enable_game_mode: false,
             clean_memory: true,
-            set_high_priority: true,
+            set_high_priority: false,
             ..Default::default()
         };
+        let mut backend = MockBackend::default();
         for game in [
             "VALORANT-Win64-Shipping.exe",
             "League of Legends.exe",
             "crossfire.exe",
         ] {
-            let (result, session) = run_boost(&config, Some(game));
+            let (result, session) = run_boost_with(&config, Some(game), &mut backend);
             assert!(result.errors.is_empty());
             assert!(!session.has_changes());
             assert!(!result.priority_boosted);
             assert_eq!(result.memory_freed_mb, 0);
-            assert_eq!(result.messages.len(), 2);
+            assert_eq!(result.messages.len(), 1);
+            assert!(result.messages[0].contains("内存"));
         }
+        assert!(backend.boosted_games.is_empty());
+    }
+
+    #[test]
+    fn priority_changes_are_recorded_and_restored_in_session() {
+        let change = PriorityChange {
+            pid: 4242,
+            exe_name: "crossfire.exe".to_string(),
+            original_class: 0x20,
+            applied_class: game_priority::GAME_PRIORITY_CLASS,
+            creation_time: 0,
+        };
+        let config = crate::config::AppConfig {
+            enable_high_perf_power: false,
+            enable_game_mode: false,
+            set_high_priority: true,
+            ..Default::default()
+        };
+        let mut backend = MockBackend {
+            priority_report: PriorityBoostReport {
+                matched: 1,
+                already_elevated: 0,
+                changes: vec![change.clone()],
+                failures: Vec::new(),
+            },
+            ..Default::default()
+        };
+        let (result, mut session) = run_boost_with(&config, Some("crossfire.exe"), &mut backend);
+        assert!(result.priority_boosted);
+        assert!(result.errors.is_empty());
+        assert!(session.has_changes());
+        assert!(session.has_priority_changes());
+        assert_eq!(backend.boosted_games, ["crossfire.exe".to_string()]);
+        assert!(session.restore_with(&mut backend).is_empty());
+        assert!(!session.has_changes());
+        assert_eq!(backend.restored_priorities, [change]);
+    }
+
+    #[test]
+    fn priority_restore_failure_is_retained_for_retry() {
+        let change = PriorityChange {
+            pid: 77,
+            exe_name: "cs2.exe".to_string(),
+            original_class: 0x20,
+            applied_class: game_priority::GAME_PRIORITY_CLASS,
+            creation_time: 0,
+        };
+        let config = crate::config::AppConfig {
+            enable_high_perf_power: false,
+            enable_game_mode: false,
+            set_high_priority: true,
+            ..Default::default()
+        };
+        let mut backend = MockBackend {
+            priority_report: PriorityBoostReport {
+                matched: 1,
+                already_elevated: 0,
+                changes: vec![change.clone()],
+                failures: Vec::new(),
+            },
+            priority_restore_failure: Some(77),
+            ..Default::default()
+        };
+        let (_, mut session) = run_boost_with(&config, Some("cs2.exe"), &mut backend);
+        assert_eq!(session.restore_with(&mut backend).len(), 1);
+        assert!(session.has_priority_changes());
+        backend.priority_restore_failure = None;
+        assert!(session.restore_with(&mut backend).is_empty());
+        assert!(!session.has_changes());
+        assert_eq!(backend.restored_priorities, [change]);
+    }
+
+    #[test]
+    fn priority_report_without_running_game_is_informational() {
+        let config = crate::config::AppConfig {
+            enable_high_perf_power: false,
+            enable_game_mode: false,
+            set_high_priority: true,
+            ..Default::default()
+        };
+        let mut backend = MockBackend::default();
+        let (result, session) = run_boost_with(&config, Some("cs2.exe"), &mut backend);
+        assert!(result.errors.is_empty());
+        assert!(!result.priority_boosted);
+        assert!(!session.has_changes());
+        assert!(result
+            .messages
+            .iter()
+            .any(|message| message.contains("未检测到目标游戏进程")));
+
+        let (result, session) = run_boost_with(&config, None, &mut backend);
+        assert!(result.errors.is_empty());
+        assert!(!session.has_changes());
+        assert!(result
+            .messages
+            .iter()
+            .any(|message| message.contains("未设置目标游戏")));
+        assert_eq!(backend.boosted_games.len(), 1);
     }
 
     #[test]

@@ -1,6 +1,8 @@
 use crate::core::command;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(windows, test))]
+use std::path::PathBuf;
 
 pub struct GpuInfo {
     pub name: String,
@@ -11,41 +13,80 @@ pub struct GpuInfo {
     pub driver_version: String,
 }
 
-fn parse_gpu_info(line: &str) -> Option<GpuInfo> {
-    let parts: Vec<&str> = line.split(',').map(str::trim).collect();
-    if parts.len() != 6 || parts[0].is_empty() || parts[5].is_empty() {
-        return None;
-    }
-    let gpu = GpuInfo {
-        name: parts[0].to_string(),
-        temperature: parts[1].parse().ok()?,
-        usage_percent: parts[2].parse().ok()?,
-        memory_used_mb: parts[3].parse().ok()?,
-        memory_total_mb: parts[4].parse().ok()?,
-        driver_version: parts[5].to_string(),
-    };
-    if !gpu.temperature.is_finite() || !gpu.usage_percent.is_finite() || gpu.memory_total_mb == 0 {
+fn validate_gpu(gpu: GpuInfo) -> Option<GpuInfo> {
+    if !gpu.usage_percent.is_finite() || gpu.memory_total_mb == 0 {
         return None;
     }
     Some(gpu)
 }
 
+/// Missing or unparsable temperatures are reported as 0.0 instead of
+/// discarding the whole GPU reading.
+fn parse_temperature(raw: &str) -> f32 {
+    match raw.parse::<f32>() {
+        Ok(value) if value.is_finite() => value,
+        _ => 0.0,
+    }
+}
+
+fn parse_gpu_info(line: &str) -> Option<GpuInfo> {
+    let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+    if parts.len() != 6 || parts[0].is_empty() || parts[5].is_empty() {
+        return None;
+    }
+    validate_gpu(GpuInfo {
+        name: parts[0].to_string(),
+        temperature: parse_temperature(parts[1]),
+        usage_percent: parts[2].parse().ok()?,
+        memory_used_mb: parts[3].parse().ok()?,
+        memory_total_mb: parts[4].parse().ok()?,
+        driver_version: parts[5].to_string(),
+    })
+}
+
+/// Parse dynamic readings only; static name and driver fields stay empty and
+/// are filled from the monitor's cached static values.
+fn parse_gpu_metrics(line: &str) -> Option<GpuInfo> {
+    let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    validate_gpu(GpuInfo {
+        name: String::new(),
+        temperature: parse_temperature(parts[0]),
+        usage_percent: parts[1].parse().ok()?,
+        memory_used_mb: parts[2].parse().ok()?,
+        memory_total_mb: parts[3].parse().ok()?,
+        driver_version: String::new(),
+    })
+}
+
 /// Unsupported/missing measurements are omitted instead of being reported as 0.
-pub fn get_gpu_info() -> Vec<GpuInfo> {
-    let output = command::run_hidden("nvidia-smi", &[
-        "--query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total,driver_version",
-        "--format=csv,noheader,nounits",
-    ]);
+/// Static adapter name and driver fields are queried only when requested.
+pub fn get_gpu_info(include_static: bool) -> Vec<GpuInfo> {
+    let query = if include_static {
+        "--query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total,driver_version"
+    } else {
+        "--query-gpu=temperature.gpu,utilization.gpu,memory.used,memory.total"
+    };
+    let output = command::run_hidden("nvidia-smi", &[query, "--format=csv,noheader,nounits"]);
     match output {
         Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
             .lines()
-            .filter_map(parse_gpu_info)
+            .filter_map(|line| {
+                if include_static {
+                    parse_gpu_info(line)
+                } else {
+                    parse_gpu_metrics(line)
+                }
+            })
             .collect(),
         _ => Vec::new(),
     }
 }
 
 /// Graphics preferences use the full executable path as the value name.
+#[cfg(any(windows, test))]
 pub fn validate_game_exe_path(game_exe: &str) -> Result<PathBuf, String> {
     let trimmed = game_exe.trim();
     let trimmed = trimmed
@@ -562,8 +603,38 @@ mod tests {
         let gpu = parse_gpu_info("NVIDIA Test, 50, 0, 100, 8192, 600.1").unwrap();
         assert_eq!(gpu.usage_percent, 0.0);
         assert!(parse_gpu_info("NVIDIA Test, N/A, N/A, 100, 8192, 600.1").is_none());
-        assert!(parse_gpu_info("NVIDIA Test, NaN, 0, 100, 8192, 600.1").is_none());
+        let missing_temp = parse_gpu_info("NVIDIA Test, N/A, 12, 100, 8192, 600.1").unwrap();
+        assert_eq!(missing_temp.temperature, 0.0);
+        assert_eq!(missing_temp.usage_percent, 12.0);
+        assert_eq!(missing_temp.memory_used_mb, 100);
+        assert_eq!(missing_temp.memory_total_mb, 8192);
+        assert_eq!(
+            parse_gpu_info("NVIDIA Test, NaN, 0, 100, 8192, 600.1")
+                .unwrap()
+                .temperature,
+            0.0
+        );
+        assert_eq!(
+            parse_gpu_info("NVIDIA Test, inf, 0, 100, 8192, 600.1")
+                .unwrap()
+                .temperature,
+            0.0
+        );
+        assert!(parse_gpu_info("NVIDIA Test, 50, NaN, 100, 8192, 600.1").is_none());
+        assert!(parse_gpu_info("NVIDIA Test, 50, 0, 100, 0, 600.1").is_none());
+        assert!(parse_gpu_info("NVIDIA Test, 50, 0, 100, 8192, ").is_none());
         assert!(parse_gpu_info("error").is_none());
+        let metrics = parse_gpu_metrics("50, 0, 100, 8192").unwrap();
+        assert!(metrics.name.is_empty());
+        assert!(metrics.driver_version.is_empty());
+        assert_eq!(metrics.memory_used_mb, 100);
+        let metrics = parse_gpu_metrics("N/A, 12, 100, 8192").unwrap();
+        assert_eq!(metrics.temperature, 0.0);
+        assert_eq!(metrics.usage_percent, 12.0);
+        let metrics = parse_gpu_metrics("NaN, 12, 100, 8192").unwrap();
+        assert_eq!(metrics.temperature, 0.0);
+        assert!(parse_gpu_metrics("N/A, N/A, 100, 8192").is_none());
+        assert!(parse_gpu_metrics("50, 0, 100").is_none());
     }
 
     #[test]

@@ -56,13 +56,73 @@ fn powercfg(args: &[&str]) -> Result<Vec<u8>, String> {
     }
 }
 
-pub fn get_active_power_plan_guid() -> Result<String, String> {
-    let output = powercfg(&["/getactivescheme"])?;
-    let guids = parse_power_guids(&output);
-    if guids.len() != 1 {
-        return Err("无法识别当前电源方案 GUID，未修改电源设置".to_string());
+#[cfg(any(windows, test))]
+fn format_guid(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        data1,
+        data2,
+        data3,
+        data4[0],
+        data4[1],
+        data4[2],
+        data4[3],
+        data4[4],
+        data4[5],
+        data4[6],
+        data4[7]
+    )
+}
+
+/// Read the active scheme through the power API so settings refreshes do not
+/// spawn a `powercfg` process.
+#[cfg(windows)]
+fn active_power_plan_guid() -> Result<String, String> {
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Power::PowerGetActiveScheme;
+
+    let mut guid = std::ptr::null_mut();
+    // SAFETY: A null user root selects the current user's active scheme. On
+    // success the API allocates one GUID that is copied and freed here.
+    let status = unsafe { PowerGetActiveScheme(std::ptr::null_mut(), &mut guid) };
+    if status != ERROR_SUCCESS {
+        if !guid.is_null() {
+            // SAFETY: A non-null out-pointer from the API owns one LocalAlloc buffer.
+            unsafe {
+                LocalFree(guid.cast());
+            }
+        }
+        return Err(format!(
+            "无法读取当前电源方案：{}",
+            std::io::Error::from_raw_os_error(status as i32)
+        ));
     }
-    Ok(guids[0].clone())
+    if guid.is_null() {
+        return Err("无法读取当前电源方案：未返回 GUID".to_string());
+    }
+    // SAFETY: The API returned a non-null pointer to an initialized GUID; the
+    // allocation is released with LocalFree.
+    let value = unsafe { *guid };
+    unsafe {
+        LocalFree(guid.cast());
+    }
+    Ok(format_guid(
+        value.data1,
+        value.data2,
+        value.data3,
+        value.data4,
+    ))
+}
+
+pub fn get_active_power_plan_guid() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        active_power_plan_guid()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("仅支持 Windows".to_string())
+    }
 }
 
 pub fn set_active_power_plan(guid: &str) -> Result<(), String> {
@@ -109,6 +169,19 @@ pub fn get_active_power_plan() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_guid_components_as_lowercase_guid() {
+        assert_eq!(
+            format_guid(
+                0x8c5e7fda,
+                0xe8bf,
+                0x4a96,
+                [0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c]
+            ),
+            HIGH_PERF_GUID
+        );
+    }
 
     #[test]
     fn parses_chinese_uppercase_and_custom_power_guids() {

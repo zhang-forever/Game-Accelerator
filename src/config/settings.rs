@@ -150,12 +150,12 @@ impl AppConfig {
             .map_err(|e| format!("无法保存配置（{}）：{}", path.display(), e))
     }
 
-    /// Competitive presets never opt into process manipulation.
+    /// Competitive presets never opt into process termination or memory
+    /// trimming. The explicit priority preference is kept.
     pub fn select_competitive_game(&mut self, exe: &str) {
         self.selected_game = Some(exe.to_string());
         self.kill_background_processes = false;
         self.clean_memory = false;
-        self.set_high_priority = false;
     }
 }
 
@@ -347,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn competitive_preset_disables_legacy_process_options() {
+    fn competitive_preset_disables_legacy_process_options_but_keeps_priority_choice() {
         let mut config = AppConfig {
             kill_background_processes: true,
             clean_memory: true,
@@ -357,7 +357,7 @@ mod tests {
         config.select_competitive_game("VALORANT-Win64-Shipping.exe");
         assert!(!config.kill_background_processes);
         assert!(!config.clean_memory);
-        assert!(!config.set_high_priority);
+        assert!(config.set_high_priority);
     }
 
     #[test]

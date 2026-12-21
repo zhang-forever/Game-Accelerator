@@ -83,3 +83,24 @@ jobs:
             dist/GameAccelerator-*-windows-x64.msi.sha256
             dist/GameAccelerator/SHA256SUMS.txt
           if-no-files-found: error
+
+  macos-cross-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check macOS targets
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo check --locked --all-targets --target aarch64-apple-darwin
+          cargo check --locked --all-targets --target x86_64-apple-darwin

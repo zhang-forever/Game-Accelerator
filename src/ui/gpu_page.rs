@@ -1,6 +1,5 @@
 use super::{theme, widgets};
 use crate::app::{ActionTarget, GameAcceleratorApp};
-use crate::core::game_scanner::DetectedGame;
 use crate::core::gpu_manager;
 
 pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
@@ -36,16 +35,16 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                 ui.set_min_width(ui.available_width());
                 widgets::section_header(ui, "显卡概览");
 
-                if !snap.gpu_available {
+                if !snap.gpu_detected {
                     ui.label(
-                        egui::RichText::new("暂无 NVIDIA 监控读数")
+                        egui::RichText::new("未检测到显卡")
                             .size(18.0)
                             .color(p.text_primary),
                     );
                     ui.add_space(8.0);
                     ui.label(
                         egui::RichText::new(
-                            "AMD / Intel 显卡或缺少 nvidia-smi 时，无法显示这里的实时数据。CPU 与内存监控仍可使用。",
+                            "未能通过 DXGI 或 nvidia-smi 检测到显卡。实时占用率与显存来自 Windows 性能计数器或 nvidia-smi；缺少这些数据时无法显示这里的监控信息。CPU 与内存监控仍可使用。",
                         )
                         .size(12.0)
                         .color(p.text_secondary),
@@ -62,7 +61,11 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                             .strong()
                             .color(p.text_primary),
                         );
-                        widgets::status_badge(ui, "监控中", p.success);
+                        if snap.gpu_available {
+                            widgets::status_badge(ui, "监控中", p.success);
+                        } else {
+                            widgets::status_badge(ui, "已检测 · 无实时读数", p.warning);
+                        }
                     });
                     ui.add_space(6.0);
                     ui.label(
@@ -77,9 +80,23 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                         .size(12.0)
                         .color(p.text_secondary),
                     );
-                    ui.add_space(18.0);
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(if snap.gpu_available {
+                            "占用率与显存来自 Windows 性能计数器，型号来自 DXGI；NVIDIA 显卡在 nvidia-smi 可用时补充温度与驱动信息。"
+                        } else {
+                            "已检测到显卡，但当前没有可用的实时占用率计数器（Windows 性能计数器或 nvidia-smi 未返回数据）。型号与专用显存来自 DXGI；NVIDIA 显卡在 nvidia-smi 可用时补充温度与驱动信息。"
+                        })
+                        .size(11.0)
+                        .color(p.text_dim),
+                    );
+                    ui.add_space(14.0);
 
-                    let usage = format!("{:.0}%", snap.gpu_usage);
+                    let usage = if snap.gpu_available {
+                        format!("{:.0}%", snap.gpu_usage)
+                    } else {
+                        "—".to_string()
+                    };
                     let temperature = if snap.gpu_temp > 0.0 {
                         format!("{:.0} °C", snap.gpu_temp)
                     } else {
@@ -91,9 +108,11 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     });
 
                     ui.add_space(16.0);
-                    widgets::gauge_row(ui, "负载", snap.gpu_usage);
-                    if snap.gpu_mem_total_mb > 0 {
+                    if snap.gpu_available {
+                        widgets::gauge_row(ui, "负载", snap.gpu_usage);
                         ui.add_space(10.0);
+                    }
+                    if snap.gpu_mem_total_mb > 0 {
                         widgets::gauge_row(
                             ui,
                             "显存",
@@ -216,21 +235,15 @@ fn detected_games_card(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
         || app.is_restoring
         || app.game_scan_busy
         || app.process_refresh_busy;
-    let rows: Vec<(DetectedGame, bool)> = app
+    let configured: Vec<bool> = app
         .detected_games
         .iter()
-        .cloned()
         .map(|game| {
             let key = gpu_manager::normalize_gpu_path(&game.exe_path.to_string_lossy());
-            let configured = app.high_perf_gpu_paths.contains(&key);
-            (game, configured)
+            app.high_perf_gpu_paths.contains(&key)
         })
         .collect();
-    let pending_paths: Vec<String> = rows
-        .iter()
-        .filter(|(_, configured)| !configured)
-        .map(|(game, _)| game.exe_path.display().to_string())
-        .collect();
+    let has_pending = configured.iter().any(|&configured| !configured);
 
     let mut rescan = false;
     let mut apply_all = false;
@@ -245,7 +258,7 @@ fn detected_games_card(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     .strong()
                     .color(p.text_primary),
             );
-            widgets::status_badge(ui, &format!("{} 个", rows.len()), p.accent_text);
+            widgets::status_badge(ui, &format!("{} 个", configured.len()), p.accent_text);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let rescan_button =
                     theme::secondary_button(ui, "重新扫描").min_size(egui::vec2(84.0, 30.0));
@@ -259,7 +272,7 @@ fn detected_games_card(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                 let all_button =
                     theme::primary_button(ui, "全部设为高性能").min_size(egui::vec2(124.0, 30.0));
                 if ui
-                    .add_enabled(!busy && !pending_paths.is_empty(), all_button)
+                    .add_enabled(!busy && has_pending, all_button)
                     .on_hover_text("为所有尚未配置的游戏设置 Windows 高性能显卡首选项")
                     .clicked()
                 {
@@ -278,7 +291,7 @@ fn detected_games_card(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                         .color(p.text_secondary),
                 );
             });
-        } else if rows.is_empty() {
+        } else if app.detected_games.is_empty() {
             ui.label(
                 egui::RichText::new(
                     "未在本机常见游戏目录中发现游戏，可在下方手动填写游戏 EXE 完整路径。",
@@ -287,7 +300,8 @@ fn detected_games_card(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                 .color(p.text_secondary),
             );
         } else {
-            for (index, (game, configured)) in rows.iter().enumerate() {
+            for (index, game) in app.detected_games.iter().enumerate() {
+                let is_configured = configured[index];
                 let path_text = game.exe_path.display().to_string();
                 ui.horizontal(|ui| {
                     let right_width = 116.0;
@@ -320,7 +334,7 @@ fn detected_games_card(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                         },
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if *configured {
+                        if is_configured {
                             configured_badge(ui, p.success);
                         } else {
                             let button = theme::secondary_button(ui, "设为高性能")
@@ -335,7 +349,7 @@ fn detected_games_card(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                         }
                     });
                 });
-                if index + 1 < rows.len() {
+                if index + 1 < app.detected_games.len() {
                     ui.add_space(8.0);
                 }
             }
@@ -346,14 +360,24 @@ fn detected_games_card(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
         app.refresh_detected_games();
     }
     if let Some(index) = apply_one {
-        if let Some((game, _)) = rows.get(index) {
-            let path = game.exe_path.display().to_string();
+        if let Some(path) = app
+            .detected_games
+            .get(index)
+            .map(|game| game.exe_path.display().to_string())
+        {
             app.start_action(ActionTarget::Gpu, move || {
                 gpu_manager::force_discrete_gpu_for_game(&path)
             });
         }
     }
     if apply_all {
+        let pending_paths: Vec<String> = app
+            .detected_games
+            .iter()
+            .zip(configured.iter())
+            .filter(|(_, is_configured)| !**is_configured)
+            .map(|(game, _)| game.exe_path.display().to_string())
+            .collect();
         app.start_action(ActionTarget::Gpu, move || {
             gpu_manager::force_discrete_gpu_for_games(&pending_paths)
         });

@@ -1,10 +1,10 @@
 # Game Accelerator
 
-A Windows 10/11 tool for managing local resources and game settings, built with Rust and egui. The current local source version is **1.3.1**, with four competitive game presets: VALORANT, League of Legends, CrossFire, and NZM Future.
+A Windows 10/11 tool for managing local resources and game settings, built with Rust and egui. The current local source version is **1.4.0**, with four competitive game presets: VALORANT, League of Legends, CrossFire, and NZM Future.
 
 [简体中文](README.md) · [GitHub Releases](https://github.com/zhang-forever/Game-Accelerator/releases) · [MIT](LICENSE)
 
-Version 1.3.1 defaults to the Ant Design light theme, and the top bar switches live between Ant Design, shadcn, Linear, and GitHub themes. Performance Overview brings game presets, session controls, and resource cards of equal width together, with telemetry tabs for live curves, Disk and Network, and thread load. Process Management offers three views: Categories, Process Tree, and Process List, including Disk I/O and opening a process's file location in Explorer. System Optimization includes system settings and a reversible Startup Apps manager. The Save and Restore Defaults buttons stay at the bottom of Preferences. The default window is 1080×720, with a minimum size of 880×560 and scrollable page content.
+Version 1.4.0 defaults to the Ant Design light theme, and the top bar switches live between Ant Design, shadcn, Linear, and GitHub themes. Performance Overview brings game presets, session controls, and resource cards of equal width together: the CPU card shows live frequency, power, and ACPI thermal-zone temperature, the GPU card shows utilization and dedicated VRAM, and telemetry tabs cover live curves, Disk and Network, and thread load. Process Management offers three views: Categories, Process Tree, and Process List, including Disk I/O and opening a process's file location in Explorer. System Optimization includes system settings and a reversible Startup Apps manager. The Save and Restore Defaults buttons stay at the bottom of Preferences, which also offers an opt-in session-scoped target game priority boost. Sampling and UI repainting rates drop automatically while the window is minimized. The default window is 1080×720, with a minimum size of 880×560 and scrollable page content.
 
 ![Game Accelerator Performance Overview](docs/screenshot.png)
 
@@ -24,20 +24,20 @@ To run from this repository:
    ```
 
 3. Choose a game preset in “性能概览” (Performance Overview) or “偏好设置” (Preferences) and keep the default options for the first trial. Click “启动加速” (Start Boost) and keep the app running during your game.
-4. Click “停止并恢复原设置” (Stop and Restore Original Settings) or close the app normally after playing to restore the power plan and Windows Game Mode settings that were active before the session. Check the status messages for the result.
+4. Click “停止并恢复原设置” (Stop and Restore Original Settings) or close the app normally after playing to restore the power plan, Windows Game Mode, and (when enabled) target-game priority settings that were active before the session. Check the status messages for the result.
 
-The local source can build both a 1.3.1 portable ZIP and a Windows MSI installer. For GitHub downloads, check the versions and attachments listed on Releases. The older v1.0.0 EXE does not include the session restoration and defaults described here.
+The local source can build both a 1.4.0 portable ZIP and a Windows MSI installer. For GitHub downloads, check the versions and attachments listed on Releases. The older v1.0.0 EXE does not include the session restoration and defaults described here.
 
 ## Defaults and restoration
 
-Windows Game Mode and a high-performance power plan are enabled for a boost session by default. **Background process termination is disabled by default.** System-wide process memory trimming and automatic game priority changes are disabled. Presets identify game processes and can be edited for your installation.
+Windows Game Mode and a high-performance power plan are enabled for a boost session by default. **Background process termination is disabled by default.** System-wide process memory trimming is disabled. Raising the target game's process priority is disabled by default and can be enabled in Preferences; it only affects the selected game and is restored when the session ends. Presets identify game processes and can be edited for your installation.
 
 | Operation | When it runs | After stopping or closing |
 |-----------|--------------|---------------------------|
 | Session power plan and Game Mode | After manually starting boost | Attempts to restore the previous settings; reports restoration failures |
 | Background process termination | When enabled by the user, or manually on the process page | Closed applications are not restarted; unsaved work cannot be recovered |
 | System-wide memory trimming | Disabled | Does not trim all system processes |
-| Automatic game priority changes | Disabled | Does not change game process priority |
+| Target game priority boost | When enabled by the user and the selected game is running at boost start or detected during the session | Attempts to restore the original priority on stop or exit |
 | Manual changes on System Optimization or GPU Settings | When the user clicks a control | Remain applied, sometimes requiring a restart; excluded from session restoration |
 
 Normal stopping or closing runs session restoration. Forced termination, power loss, or a crash may prevent it from completing; check Windows power and Game Mode settings afterward. A high-performance power plan may increase power use, fan noise, and temperature, so choose according to your PC's workload.
@@ -46,7 +46,7 @@ This tool manages local resources and Windows settings. FPS and online latency e
 
 ## Features and input requirements
 
-- Performance Overview displays CPU, memory, GPU, and process information; its telemetry card includes Live Curves, Disk and Network, and Thread Load tabs. NVIDIA GPU utilization, temperature, and VRAM readings require an available `nvidia-smi`; other GPUs may not provide these readings.
+- Performance Overview displays CPU (live frequency, power, ACPI thermal-zone temperature), memory, GPU, and process information; its telemetry card includes Live Curves, Disk and Network, and Thread Load tabs. CPU power comes from Windows Energy Meter; thermal-zone temperature is the system ACPI reading (hidden when unavailable and not a core temperature). GPU utilization and dedicated memory come from the Windows GPU Engine and GPU Adapter Memory performance counters (vendor-neutral when the system exposes them); adapter model comes from DXGI, while NVIDIA driver version and temperature are added from `nvidia-smi` when available. Monitoring sampling and UI refresh rates are reduced automatically while the window is minimized and restored immediately when it returns.
 - Process Management offers three views: Categories, Process Tree, and Process List, covering an expanded set of process categories, showing Disk I/O, and offering Open File Location in Explorer, with search, sorting, and confirmation before termination. Save application work first; the protected list does not establish that every third-party application can be closed safely.
 - System Optimization offers manual power, Game Mode, and other settings plus a reversible Startup Apps manager. Disabling a startup entry uses the Windows StartupApproved mechanism and can be undone at any time; the GUI reports unavailable features or insufficient permissions.
 - Game process identification accepts an **EXE filename or full path**, such as `VALORANT-Win64-Shipping.exe`.
@@ -79,8 +79,8 @@ dist/
 │   ├── Diagnostics.cmd
 │   ├── 使用说明.txt
 │   └── SHA256SUMS.txt
-├── GameAccelerator-1.3.1-windows-x64.zip
-└── GameAccelerator-1.3.1-windows-x64.zip.sha256
+├── GameAccelerator-1.4.0-windows-x64.zip
+└── GameAccelerator-1.4.0-windows-x64.zip.sha256
 ```
 
 Packaging preserves existing directories. The ZIP includes only the distribution files above and excludes runtime `data`, configuration, and diagnostic reports. Use `Get-FileHash -Algorithm SHA256` to compare ZIP and EXE hashes with the supplied checksum files.
@@ -104,8 +104,8 @@ Default outputs:
 
 ```text
 dist/
-├── GameAccelerator-1.3.1-windows-x64.msi
-└── GameAccelerator-1.3.1-windows-x64.msi.sha256
+├── GameAccelerator-1.4.0-windows-x64.msi
+└── GameAccelerator-1.4.0-windows-x64.msi.sha256
 ```
 
 The MSI installs per user: the wizard accepts any writable directory and defaults to `%LOCALAPPDATA%\Programs\Game Accelerator`. It creates Start Menu and Desktop shortcuts, requires no administrator privileges, and replaces older versions through a fixed UpgradeCode. The installer definition lives in `wix/main.wxs` and the license text in `wix/License.rtf`.
@@ -120,7 +120,7 @@ Double-click `Diagnostics.cmd` in the portable directory and wait for completion
 | Cannot write configuration or the report | Move the entire portable directory to a writable location; extract the ZIP before use and avoid protected installation directories |
 | An operation reports insufficient privileges | Check the specific failure, then use the app's administrator button if that operation requires elevation and review the UAC prompt |
 | Game process not found | Launch the game and check its actual EXE; launchers and the running game may have different names |
-| No GPU temperature or utilization | Check the NVIDIA driver and availability of `nvidia-smi`; CPU and memory monitoring remain available |
+| No GPU temperature | GPU utilization and memory usage come from Windows PDH counters (`GPU Engine` / `GPU Adapter Memory`); model and VRAM come from DXGI. When PDH counters are unavailable, utilization and memory usage can fall back to `nvidia-smi`; when DXGI is unavailable, model and VRAM can fall back to `nvidia-smi`. Temperature is shown only for NVIDIA GPUs when the driver and `nvidia-smi` are available. |
 | A setting remains changed after stopping | Check restoration errors; manual page actions and closed applications are excluded from automatic restoration |
 
 ## Development and verification

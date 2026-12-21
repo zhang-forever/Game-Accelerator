@@ -8,6 +8,20 @@ Version 1.4.0 defaults to the Ant Design light theme, and the top bar switches l
 
 ![Game Accelerator Performance Overview](docs/screenshot.png)
 
+## Release notes
+
+### v1.4.0
+
+- **New**: live CPU frequency, package power (Windows Energy Meter), and ACPI thermal-zone temperature; GPU utilization and dedicated VRAM now come from the Windows `GPU Engine` / `GPU Adapter Memory` performance counters (AMD / Intel / NVIDIA), with adapter model and total VRAM from DXGI and metrics matched to one adapter by LUID; NVIDIA temperature and driver details are still added through `nvidia-smi` when available.
+- **New**: opt-in "target game priority boost" (off by default). It raises only the selected game process during a session, restores the original priority on stop or exit, verifies process creation time to avoid PID reuse, and re-applies after the game restarts within the session.
+- **New**: monitoring sampling and UI repaint rates drop automatically while the window is minimized and return to normal immediately when restored.
+- **Improved**: the active power scheme is read through the Windows API instead of spawning `powercfg`; `nvidia-smi` runs only when an NVIDIA adapter exists and backs off after failures; monitor snapshots and process-name sets share `Arc` storage; CPU power and thermal-zone readings are sampled every 2s; process close, background cleanup, and priority restore validate process start/creation time; UI pages avoid per-frame allocations and table clones.
+- **Compatibility**: full-process memory trimming stays disabled and no background process is stopped by default; game, anti-cheat, and voice processes stay protected; macOS cross-compilation checks were added (compile-only validation; functionality remains Windows-only).
+- **Known limitations**: CPU core temperature and non-NVIDIA GPU temperature require a kernel driver or vendor SDK; ACPI thermal-zone temperature is not a CPU core temperature; GPU temperature and driver details are shown only for NVIDIA with `nvidia-smi` available; installers are unsigned, so SmartScreen may warn about an unknown publisher.
+- **Verification**: 169 tests passed, clippy clean, release build, read-only diagnostics, and GUI smoke test passed, Windows CI and macOS cross-checks passed.
+
+See [GitHub Releases](https://github.com/zhang-forever/Game-Accelerator/releases/tag/v1.4.0) for the full release notes, downloads, and checksum files.
+
 ## Try it on your PC
 
 If you have a portable package, extract all files into a directory you can write to, then double-click `GameAccelerator\Start.cmd`. Settings live in the adjacent `data` directory. The app starts with standard user privileges; use its administrator button when a specific operation needs UAC elevation.
@@ -37,7 +51,7 @@ Windows Game Mode and a high-performance power plan are enabled for a boost sess
 | Session power plan and Game Mode | After manually starting boost | Attempts to restore the previous settings; reports restoration failures |
 | Background process termination | When enabled by the user, or manually on the process page | Closed applications are not restarted; unsaved work cannot be recovered |
 | System-wide memory trimming | Disabled | Does not trim all system processes |
-| Target game priority boost | When enabled by the user and the selected game is running at boost start or detected during the session | Attempts to restore the original priority on stop or exit |
+| Target game priority boost | When enabled by the user and the selected game is running at boost start or is detected (including a relaunch) during the session | Attempts to restore the original priority on stop or exit |
 | Manual changes on System Optimization or GPU Settings | When the user clicks a control | Remain applied, sometimes requiring a restart; excluded from session restoration |
 
 Normal stopping or closing runs session restoration. Forced termination, power loss, or a crash may prevent it from completing; check Windows power and Game Mode settings afterward. A high-performance power plan may increase power use, fan noise, and temperature, so choose according to your PC's workload.

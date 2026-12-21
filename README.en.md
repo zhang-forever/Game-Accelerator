@@ -12,15 +12,48 @@ Version 1.4.0 defaults to the Ant Design light theme, and the top bar switches l
 
 ### v1.4.0
 
-- **New**: live CPU frequency, package power (Windows Energy Meter), and ACPI thermal-zone temperature; GPU utilization and dedicated VRAM now come from the Windows `GPU Engine` / `GPU Adapter Memory` performance counters (AMD / Intel / NVIDIA), with adapter model and total VRAM from DXGI and metrics matched to one adapter by LUID; NVIDIA temperature and driver details are still added through `nvidia-smi` when available.
-- **New**: opt-in "target game priority boost" (off by default). It raises only the selected game process during a session, restores the original priority on stop or exit, verifies process creation time to avoid PID reuse, and re-applies after the game restarts within the session.
-- **New**: monitoring sampling and UI repaint rates drop automatically while the window is minimized and return to normal immediately when restored.
-- **Improved**: the active power scheme is read through the Windows API instead of spawning `powercfg`; `nvidia-smi` runs only when an NVIDIA adapter exists and backs off after failures; monitor snapshots and process-name sets share `Arc` storage; CPU power and thermal-zone readings are sampled every 2s; process close, background cleanup, and priority restore validate process start/creation time; UI pages avoid per-frame allocations and table clones.
-- **Compatibility**: full-process memory trimming stays disabled and no background process is stopped by default; game, anti-cheat, and voice processes stay protected; macOS cross-compilation checks were added (compile-only validation; functionality remains Windows-only).
-- **Known limitations**: CPU core temperature and non-NVIDIA GPU temperature require a kernel driver or vendor SDK; ACPI thermal-zone temperature is not a CPU core temperature; GPU temperature and driver details are shown only for NVIDIA with `nvidia-smi` available; installers are unsigned, so SmartScreen may warn about an unknown publisher.
-- **Verification**: 169 tests passed, clippy clean, release build, read-only diagnostics, and GUI smoke test passed, Windows CI and macOS cross-checks passed.
+This release adds CPU/GPU hardware telemetry, reduces monitoring and UI overhead, and introduces an optional session-scoped target game priority boost.
 
-See [GitHub Releases](https://github.com/zhang-forever/Game-Accelerator/releases/tag/v1.4.0) for the full release notes, downloads, and checksum files.
+#### New features
+
+- **Live CPU telemetry**: The CPU card in Performance Overview now shows live frequency (Windows performance counters), package power (Windows Energy Meter), and ACPI thermal-zone temperature; each item is hidden automatically when the system does not expose the corresponding counter.
+- **Vendor-neutral GPU monitoring**: GPU utilization and dedicated VRAM usage now come from the Windows `GPU Engine` / `GPU Adapter Memory` performance counters (AMD / Intel / NVIDIA); adapter model and total VRAM come from DXGI, and metrics are matched to the same adapter by LUID (hybrid systems prefer the discrete GPU). NVIDIA GPUs still add temperature and driver details when `nvidia-smi` is available.
+- **Target game priority boost (off by default)**: When enabled under Preferences → One-click boost options, starting a boost or detecting the selected game during a session raises only that game's process above normal priority; the original priority is restored on stop or normal exit. It also supports the game exiting and restarting within the session and verifies process creation time to avoid PID reuse.
+- **Automatic slowdown when minimized**: While the window is minimized, monitoring sample rates and UI repaint rates are reduced (CPU/memory 2s, process/disk 5s, GPU 5s, UI 2s), returning to normal immediately when restored.
+
+#### Optimizations
+
+- The active power scheme is read through the Windows API instead of periodically spawning `powercfg`.
+- `nvidia-smi` is queried only when an NVIDIA adapter exists, and retries back off after failures (60s / 120s minimized); transient GPU metric misses keep the last valid reading.
+- Monitor snapshots use shared `Arc` storage and process-name sets are no longer deep-cloned on UI refresh; CPU power and thermal-zone readings are sampled every 2s (4s minimized).
+- Process close, background cleanup, and priority restore now validate process start time / Win32 creation time to reduce misuse from PID reuse.
+- GPU detection state is separated from live readings: when the system lacks GPU performance counters, the detected adapter model and VRAM are still shown, and missing metrics are displayed as "—".
+- Dashboard game presets, GPU scan lists, and other UI views reduce per-frame allocations and whole-table clones.
+
+#### Compatibility and safety
+
+- Continues to run with standard privileges; closing processes, changing system settings, and priority boost run only after explicit actions.
+- Session end or normal exit restores the power plan, Windows Game Mode, and target game process priority.
+- Full-process memory trimming remains disabled and no background process is stopped by default; game, anti-cheat, and voice processes remain protected.
+- Added macOS cross-compilation checks (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `-D warnings`); non-Windows targets compile with zero warnings (functionality remains Windows-oriented).
+
+#### Known limitations
+
+- CPU package core temperature and non-NVIDIA GPU temperature require a kernel driver or vendor SDK and are not provided in this release; ACPI thermal-zone temperature comes from the system thermal zone and is not a CPU core temperature.
+- GPU temperature and driver details are shown only for NVIDIA with `nvidia-smi` available; with multiple NVIDIA GPUs, temperature comes from the first device.
+- Installers are not code-signed; SmartScreen may warn about an unknown publisher.
+
+#### Verification
+
+- `cargo fmt --all -- --check`
+- `cargo clippy --locked --all-targets --release -- -W clippy::all`
+- `cargo test --locked --release` (169 tests passed)
+- Windows release build, read-only diagnostics, and GUI smoke test passed
+- GitHub Actions: Windows CI, `macos-cross-check`, and Release workflows all passed
+
+**Full changelog**: https://github.com/zhang-forever/Game-Accelerator/compare/v1.3.1...v1.4.0
+
+Downloads and checksum files are available under [GitHub Releases](https://github.com/zhang-forever/Game-Accelerator/releases/tag/v1.4.0).
 
 ## Try it on your PC
 

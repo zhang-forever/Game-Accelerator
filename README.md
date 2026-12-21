@@ -53,8 +53,6 @@ Windows 10/11 本机资源与游戏设置管理工具，使用 Rust 和 egui。�
 
 **完整变更**：https://github.com/zhang-forever/Game-Accelerator/compare/v1.3.1...v1.4.0
 
-
-**Full Changelog**: https://github.com/zhang-forever/Game-Accelerator/compare/v1.3.1...v1.4.0
 下载附件与校验文件见 [GitHub Releases](https://github.com/zhang-forever/Game-Accelerator/releases/tag/v1.4.0)。
 
 ## 在自己的电脑上试用

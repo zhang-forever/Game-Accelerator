@@ -289,7 +289,7 @@ fn summary_item(ui: &mut egui::Ui, label: &str, enabled: bool) {
             ui.painter().circle_filled(rect.center(), 3.0, p.success);
         } else {
             ui.painter()
-                .circle_stroke(rect.center(), 2.8, egui::Stroke::new(1.2, p.text_dim));
+                .circle_stroke(rect.center(), 2.8, egui::Stroke::new(1.2_f32, p.text_dim));
         }
         ui.label(egui::RichText::new(label).size(11.5).color(if enabled {
             p.text_secondary
@@ -337,7 +337,7 @@ fn preset_pill(
     let button = egui::Button::new(label)
         .fill(if selected { p.accent_bg } else { p.card_bg })
         .stroke(egui::Stroke::new(
-            1.0,
+            1.0_f32,
             if selected { p.accent } else { p.divider },
         ))
         .rounding(egui::Rounding::same(7.0))
@@ -707,7 +707,7 @@ fn tab_pill(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
             egui::Color32::TRANSPARENT
         })
         .stroke(if selected {
-            egui::Stroke::new(1.0, p.divider)
+            egui::Stroke::new(1.0_f32, p.divider)
         } else {
             egui::Stroke::NONE
         })

@@ -16,7 +16,7 @@ pub fn tinted_notice(ui: &mut egui::Ui, message: &str, fg: egui::Color32, bg: eg
         .fill(bg)
         .rounding(egui::Rounding::same(8.0))
         .inner_margin(egui::Margin::symmetric(14.0, 10.0))
-        .stroke(egui::Stroke::new(1.0, theme::with_alpha(fg, 55)))
+        .stroke(egui::Stroke::new(1.0_f32, theme::with_alpha(fg, 55)))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -193,7 +193,7 @@ pub fn sparkline_with_min_scale(
             egui::pos2(rect.left() + 2.0, mid_y),
             egui::pos2(rect.right() - 2.0, mid_y),
         ],
-        egui::Stroke::new(1.0, p.divider),
+        egui::Stroke::new(1.0_f32, p.divider),
     );
     let area_fill = theme::with_alpha(color, if p.is_dark { 38 } else { 28 });
 
@@ -251,7 +251,7 @@ pub fn sparkline_with_min_scale(
         }
         painter.line_segment(
             [egui::pos2(usable.left(), y), egui::pos2(usable.right(), y)],
-            egui::Stroke::new(1.8, color),
+            egui::Stroke::new(1.8_f32, color),
         );
         painter.circle_filled(egui::pos2(usable.right(), y), 2.4, color);
         return;
@@ -271,7 +271,7 @@ pub fn sparkline_with_min_scale(
             egui::Stroke::NONE,
         ));
     }
-    painter.add(egui::Shape::line(points, egui::Stroke::new(1.8, color)));
+    painter.add(egui::Shape::line(points, egui::Stroke::new(1.8_f32, color)));
     if let Some(last) = last {
         painter.circle_filled(last, 2.4, color);
     }
@@ -297,7 +297,7 @@ pub fn toggle_switch_response(ui: &mut egui::Ui, on: bool) -> egui::Response {
         ui.painter().circle_stroke(
             knob_center,
             8.0,
-            egui::Stroke::new(1.0, theme::with_alpha(egui::Color32::BLACK, 32)),
+            egui::Stroke::new(1.0_f32, theme::with_alpha(egui::Color32::BLACK, 32)),
         );
     }
     response

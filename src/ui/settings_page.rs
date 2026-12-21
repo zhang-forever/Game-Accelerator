@@ -299,7 +299,7 @@ fn blacklist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     .color(p.warning),
             )
             .fill(p.warning_bg)
-            .stroke(egui::Stroke::new(1.0, theme::with_alpha(p.warning, 80)))
+            .stroke(egui::Stroke::new(1.0_f32, theme::with_alpha(p.warning, 80)))
             .rounding(egui::Rounding::same(6.0))
             .min_size(egui::vec2(78.0, 24.0));
             if ui.add(cleanup).clicked() {
@@ -314,7 +314,7 @@ fn blacklist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     .color(p.text_secondary),
             )
             .fill(p.surface)
-            .stroke(egui::Stroke::new(1.0, p.card_border))
+            .stroke(egui::Stroke::new(1.0_f32, p.card_border))
             .rounding(egui::Rounding::same(6.0))
             .min_size(egui::vec2(70.0, 24.0));
             if ui.add(clear).clicked() {
@@ -371,7 +371,7 @@ fn blacklist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                 let pill = egui::Button::new(text)
                     .fill(if ineffective { p.warning_bg } else { p.surface })
                     .stroke(egui::Stroke::new(
-                        1.0,
+                        1.0_f32,
                         if ineffective {
                             theme::with_alpha(p.warning, 75)
                         } else {
@@ -538,7 +538,7 @@ fn preset_button(
         egui::Button::new(text)
             .fill(if selected { p.accent_bg } else { p.card_bg })
             .stroke(egui::Stroke::new(
-                1.0,
+                1.0_f32,
                 if selected { p.accent } else { p.divider },
             ))
             .rounding(egui::Rounding::same(12.0)),

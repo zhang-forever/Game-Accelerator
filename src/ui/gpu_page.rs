@@ -398,7 +398,7 @@ fn configured_badge(ui: &mut egui::Ui, color: egui::Color32) {
                 let draw_check = |ui: &mut egui::Ui| {
                     let (rect, _) =
                         ui.allocate_exact_size(egui::vec2(10.0, 11.0), egui::Sense::hover());
-                    let stroke = egui::Stroke::new(1.6, color);
+                    let stroke = egui::Stroke::new(1.6_f32, color);
                     ui.painter().line_segment(
                         [
                             egui::pos2(rect.left() + 0.5, rect.center().y + 1.0),

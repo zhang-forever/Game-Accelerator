@@ -789,7 +789,7 @@ impl GameAcceleratorApp {
 
                 egui::Frame::none()
                     .fill(p.surface)
-                    .stroke(egui::Stroke::new(1.0, p.divider))
+                    .stroke(egui::Stroke::new(1.0_f32, p.divider))
                     .rounding(egui::Rounding::same(8.0))
                     .inner_margin(egui::Margin::same(2.0))
                     .show(ui, |ui| {
@@ -820,7 +820,7 @@ impl GameAcceleratorApp {
                             )
                             .fill(fill)
                             .stroke(if selected {
-                                egui::Stroke::new(1.0, p.card_border)
+                                egui::Stroke::new(1.0_f32, p.card_border)
                             } else {
                                 egui::Stroke::NONE
                             })
@@ -978,7 +978,7 @@ impl eframe::App for GameAcceleratorApp {
                 ui.painter().vline(
                     panel_rect.right() - 0.5,
                     panel_rect.y_range(),
-                    egui::Stroke::new(1.0, p.card_border),
+                    egui::Stroke::new(1.0_f32, p.card_border),
                 );
                 ui.horizontal(|ui| {
                     let (rect, _) =
@@ -1033,7 +1033,7 @@ impl eframe::App for GameAcceleratorApp {
                             egui::Frame::none()
                                 .fill(p.card_bg)
                                 .rounding(egui::Rounding::same(10.0))
-                                .stroke(egui::Stroke::new(1.0, p.divider))
+                                .stroke(egui::Stroke::new(1.0_f32, p.divider))
                                 .inner_margin(egui::Margin::same(12.0))
                                 .show(ui, |ui| {
                                     ui.set_min_width((card_width - 24.0).max(10.0));

@@ -495,7 +495,7 @@ fn end_button(ui: &egui::Ui) -> egui::Button<'static> {
     let p = theme::current(ui.ctx());
     egui::Button::new(egui::RichText::new("结束").size(12.0).color(p.danger))
         .fill(p.danger_bg)
-        .stroke(egui::Stroke::new(1.0, theme::with_alpha(p.danger, 60)))
+        .stroke(egui::Stroke::new(1.0_f32, theme::with_alpha(p.danger, 60)))
         .rounding(egui::Rounding::same(8.0))
         .min_size(egui::vec2(44.0, 28.0))
 }
@@ -513,7 +513,7 @@ fn clean_list_button(ui: &egui::Ui, blacklisted: bool) -> egui::Button<'static> 
         p.accent_text
     }))
     .fill(p.surface)
-    .stroke(egui::Stroke::new(1.0, p.card_border))
+    .stroke(egui::Stroke::new(1.0_f32, p.card_border))
     .rounding(egui::Rounding::same(8.0))
     .min_size(egui::vec2(72.0, 28.0))
 }
@@ -522,7 +522,7 @@ fn location_button(ui: &egui::Ui) -> egui::Button<'static> {
     let p = theme::current(ui.ctx());
     egui::Button::new(egui::RichText::new("位置").size(11.5).color(p.accent_text))
         .fill(p.surface)
-        .stroke(egui::Stroke::new(1.0, p.card_border))
+        .stroke(egui::Stroke::new(1.0_f32, p.card_border))
         .rounding(egui::Rounding::same(8.0))
         .min_size(egui::vec2(40.0, 28.0))
 }
@@ -1331,7 +1331,7 @@ fn view_button(ui: &egui::Ui, label: &str, selected: bool) -> egui::Button<'stat
     }))
     .fill(if selected { p.accent_bg } else { p.card_bg })
     .stroke(egui::Stroke::new(
-        1.0,
+        1.0_f32,
         if selected { p.accent } else { p.divider },
     ))
     .rounding(egui::Rounding::same(8.0))

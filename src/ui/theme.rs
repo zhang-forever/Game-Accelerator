@@ -241,7 +241,7 @@ pub fn card_frame(ui: &egui::Ui) -> egui::Frame {
         .fill(p.card_bg)
         .rounding(Rounding::same(12.0))
         .inner_margin(egui::Margin::same(16.0))
-        .stroke(Stroke::new(1.0, p.card_border));
+        .stroke(Stroke::new(1.0_f32, p.card_border));
     if p.is_dark {
         frame
     } else {
@@ -316,7 +316,7 @@ pub fn apply(ctx: &egui::Context, ui_theme: UiTheme) {
     visuals.faint_bg_color = p.surface;
     visuals.window_rounding = Rounding::same(14.0);
     visuals.menu_rounding = Rounding::same(10.0);
-    visuals.window_stroke = Stroke::new(1.0, p.card_border);
+    visuals.window_stroke = Stroke::new(1.0_f32, p.card_border);
     let window_shadow = if p.is_dark {
         Shadow {
             offset: egui::vec2(0.0, 6.0),
@@ -339,12 +339,12 @@ pub fn apply(ctx: &egui::Context, ui_theme: UiTheme) {
     } else {
         p.accent_bg
     };
-    visuals.selection.stroke = Stroke::new(1.0, p.accent);
+    visuals.selection.stroke = Stroke::new(1.0_f32, p.accent);
     visuals.hyperlink_color = p.accent;
     visuals.widgets.noninteractive.bg_fill = p.card_bg;
     visuals.widgets.noninteractive.weak_bg_fill = p.card_bg;
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_primary);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.divider);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.divider);
     visuals.widgets.noninteractive.rounding = Rounding::same(8.0);
     for widget in [
         &mut visuals.widgets.inactive,
@@ -353,24 +353,24 @@ pub fn apply(ctx: &egui::Context, ui_theme: UiTheme) {
         &mut visuals.widgets.open,
     ] {
         widget.rounding = Rounding::same(8.0);
-        widget.fg_stroke = Stroke::new(1.0, p.text_primary);
-        widget.bg_stroke = Stroke::new(1.0, p.card_border);
+        widget.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+        widget.bg_stroke = Stroke::new(1.0_f32, p.card_border);
     }
     visuals.widgets.inactive.weak_bg_fill = if p.is_dark { p.surface } else { p.card_bg };
     visuals.widgets.inactive.bg_fill = visuals.widgets.inactive.weak_bg_fill;
     visuals.widgets.inactive.bg_stroke =
-        Stroke::new(1.0, if p.is_dark { p.card_border } else { p.divider });
+        Stroke::new(1.0_f32, if p.is_dark { p.card_border } else { p.divider });
     visuals.widgets.hovered.weak_bg_fill = if p.is_dark {
         p.surface_hover
     } else {
         p.surface
     };
     visuals.widgets.hovered.bg_fill = visuals.widgets.hovered.weak_bg_fill;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.card_border);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.card_border);
     visuals.widgets.active.bg_fill = p.accent_bg;
     visuals.widgets.active.weak_bg_fill = p.accent_bg;
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.accent);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.accent);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
     visuals.widgets.open.bg_fill = p.surface;
     visuals.widgets.open.weak_bg_fill = p.surface;
     style.spacing.item_spacing = egui::vec2(10.0, 10.0);

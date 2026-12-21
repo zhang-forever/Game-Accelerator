@@ -35,7 +35,7 @@ fn tab_button(ui: &egui::Ui, label: &str, selected: bool) -> egui::Button<'stati
     }))
     .fill(if selected { p.accent_bg } else { p.card_bg })
     .stroke(egui::Stroke::new(
-        1.0,
+        1.0_f32,
         if selected { p.accent } else { p.divider },
     ))
     .rounding(egui::Rounding::same(8.0))

@@ -171,9 +171,12 @@ jobs:
               throw "SHA256 mismatch for $artifact."
             }
           }
-          $entries = & tar -tf $zipPath
-          if ($LASTEXITCODE -ne 0) {
-            throw "Unable to list ZIP contents: $zipPath"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $zipPath).Path)
+          try {
+            $entries = @($archive.Entries | ForEach-Object { $_.FullName })
+          } finally {
+            $archive.Dispose()
           }
           if ($entries | Where-Object { $_ -match '(^|/)data(/|$)' }) {
             throw "Portable ZIP must not contain user data: $zipPath"

@@ -89,7 +89,7 @@ jobs:
             throw 'Diagnostic report has no total RAM.'
           }
 
-          $configMatch = [regex]::Match($report, '(?m)^config_path\s*=\s*"((?:[^"\\]|\\.)*)"\s*$')
+          $configMatch = [regex]::Match($report, '(?m)^config_path\s*=\s*["''](.+)["'']\s*$')
           if (-not $configMatch.Success) {
             throw 'Diagnostic report is missing config_path.'
           }

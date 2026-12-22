@@ -1,3 +1,4 @@
+use crate::core::game_scanner::{KnownGamePreset, KNOWN_GAMES};
 use std::collections::HashSet;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
@@ -165,17 +166,34 @@ pub fn matches_process_name(name: &str, names: &HashSet<String>) -> bool {
         .any(|candidate| normalize_exe_name(candidate) == name)
 }
 
+/// Whether an already-normalized executable basename belongs to a preset.
+pub(crate) fn preset_matches_normalized(preset: &KnownGamePreset, normalized: &str) -> bool {
+    normalized.eq_ignore_ascii_case(preset.exe_name)
+        || (preset.id == "crossfire" && normalized.eq_ignore_ascii_case("crossfire_x64.exe"))
+}
+
+/// Whether the normalized selected game, or a preset alias for it, is in the
+/// sampled set of already-normalized running process names.
+pub(crate) fn normalized_game_is_running(
+    normalized: &str,
+    running_names: &HashSet<String>,
+) -> bool {
+    if running_names.contains(normalized) {
+        return true;
+    }
+    KNOWN_GAMES
+        .iter()
+        .find(|preset| preset_matches_normalized(preset, normalized))
+        .is_some_and(|preset| {
+            running_names.contains(&preset.exe_name.to_ascii_lowercase())
+                || (preset.id == "crossfire" && running_names.contains("crossfire_x64.exe"))
+        })
+}
+
 /// Whether the selected game, or a preset alias for it, is in the sampled set
 /// of running process names.
 pub fn selected_game_is_running(selected_game: &str, running_names: &HashSet<String>) -> bool {
-    let normalized = normalize_exe_name(selected_game);
-    if running_names.contains(&normalized) {
-        return true;
-    }
-    crate::core::game_scanner::KNOWN_GAMES
-        .iter()
-        .find(|preset| preset.matches_exe(selected_game))
-        .is_some_and(|preset| running_names.iter().any(|name| preset.matches_exe(name)))
+    normalized_game_is_running(&normalize_exe_name(selected_game), running_names)
 }
 
 /// Manual requests are checked against the configuration at confirmation time,
@@ -453,6 +471,13 @@ mod tests {
         values.iter().map(|value| (*value).to_string()).collect()
     }
 
+    fn normalized_names(values: &[&str]) -> HashSet<String> {
+        values
+            .iter()
+            .map(|value| normalize_exe_name(value))
+            .collect()
+    }
+
     #[test]
     fn manual_close_rechecks_changed_whitelist_and_preserves_partial_results() {
         let pending = [
@@ -677,18 +702,37 @@ mod tests {
 
     #[test]
     fn selected_game_running_matches_names_paths_and_aliases() {
-        let running = names(&["crossfire_x64.exe", "League of Legends.exe"]);
+        let running = normalized_names(&["crossfire_x64.exe", "League of Legends.exe"]);
         assert!(selected_game_is_running("crossfire.exe", &running));
         assert!(selected_game_is_running(
             r"D:\Games\CF\crossfire.exe",
             &running
         ));
+        assert!(selected_game_is_running("CROSSFIRE.EXE", &running));
+        assert!(selected_game_is_running("crossfire_x64.exe", &running));
+        assert!(selected_game_is_running(
+            r#" "E:\CF\CrossFire_x64.EXE" "#,
+            &normalized_names(&["crossfire.exe"])
+        ));
         assert!(selected_game_is_running("League of Legends.exe", &running));
+        assert!(selected_game_is_running(
+            r"C:\Riot Games\LEAGUE OF LEGENDS.EXE",
+            &normalized_names(&["league of legends.exe"])
+        ));
+        assert!(!selected_game_is_running(
+            "league of legends.exe",
+            &normalized_names(&["notepad.exe"])
+        ));
         assert!(!selected_game_is_running("cs2.exe", &running));
         assert!(!selected_game_is_running("", &running));
+        assert!(!selected_game_is_running("crossfire", &running));
         assert!(!selected_game_is_running(
             "valorant-win64-shipping.exe",
-            &names(&["notepad.exe"])
+            &normalized_names(&["notepad.exe"])
+        ));
+        assert!(!selected_game_is_running(
+            "custom_game.exe",
+            &names(&["other.exe"])
         ));
     }
 

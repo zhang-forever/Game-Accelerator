@@ -1,10 +1,37 @@
 use super::{theme, widgets};
 use crate::app::{ActionTarget, GameAcceleratorApp};
-use crate::core::gpu_manager;
+use crate::core::gpu_manager::{self, GpuBatchSummary, GpuPreferenceState};
+use crate::monitor::SystemStats;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+const CACHE_TTL: Duration = Duration::from_millis(750);
+
+#[derive(Clone)]
+struct GpuPageCache {
+    key: String,
+    updated: Instant,
+    saw_busy: bool,
+    manual_path: String,
+    detected_states: Vec<Result<GpuPreferenceState, String>>,
+    manual_state: Option<Result<GpuPreferenceState, String>>,
+    manual_validation: Option<(String, Result<(), String>)>,
+    backup_paths: HashSet<String>,
+    last_batch: Option<GpuBatchSummary>,
+}
+
+#[derive(Clone, Default)]
+struct GpuDialogs {
+    apply_all_paths: Option<Vec<String>>,
+    undo_batch: Option<GpuBatchSummary>,
+}
 
 pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     let p = theme::current(ui.ctx());
     let snap = app.stats.lock().clone();
+    let cache = page_cache(app, ui.ctx());
+    let dialog_id = egui::Id::new("gpu_page_dialogs");
+    let mut dialogs = ui.data(|data| data.get_temp::<GpuDialogs>(dialog_id).unwrap_or_default());
 
     egui::ScrollArea::vertical()
         .id_salt("gpu_preferences")
@@ -34,20 +61,24 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
             theme::card_frame(ui).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 widgets::section_header(ui, "显卡概览");
+                ui.label(
+                    egui::RichText::new("自动识别本机显卡，并为游戏设置高性能显卡。")
+                        .size(12.0)
+                        .color(p.text_primary),
+                );
+                ui.add_space(10.0);
 
-                if !snap.gpu_detected {
+                if !snap.gpu_detected && snap.hardware_gpus.is_empty() && snap.gpu_name.is_empty() {
                     ui.label(
                         egui::RichText::new("未检测到显卡")
                             .size(18.0)
                             .color(p.text_primary),
                     );
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new(
-                            "未能通过 DXGI 或 nvidia-smi 检测到显卡。实时占用率与显存来自 Windows 性能计数器或 nvidia-smi；缺少这些数据时无法显示这里的监控信息。CPU 与内存监控仍可使用。",
-                        )
-                        .size(12.0)
-                        .color(p.text_secondary),
+                        egui::RichText::new("CPU 与内存监控仍可使用。")
+                            .size(12.0)
+                            .color(p.text_secondary),
                     );
                 } else {
                     ui.horizontal_wrapped(|ui| {
@@ -68,27 +99,28 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                         }
                     });
                     ui.add_space(6.0);
+                    let hardware_driver = snap
+                        .hardware_gpus
+                        .iter()
+                        .find(|gpu| gpu.is_primary)
+                        .map(|gpu| gpu.driver_version.trim())
+                        .filter(|version| !version.is_empty());
+                    let driver = if snap.gpu_driver.trim().is_empty() {
+                        hardware_driver.unwrap_or("")
+                    } else {
+                        snap.gpu_driver.trim()
+                    };
                     ui.label(
                         egui::RichText::new(format!(
                             "驱动版本  {}",
-                            if snap.gpu_driver.is_empty() {
+                            if driver.is_empty() {
                                 "暂无信息"
                             } else {
-                                &snap.gpu_driver
+                                driver
                             }
                         ))
                         .size(12.0)
                         .color(p.text_secondary),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(if snap.gpu_available {
-                            "占用率与显存来自 Windows 性能计数器，型号来自 DXGI；NVIDIA 显卡在 nvidia-smi 可用时补充温度与驱动信息。"
-                        } else {
-                            "已检测到显卡，但当前没有可用的实时占用率计数器（Windows 性能计数器或 nvidia-smi 未返回数据）。型号与专用显存来自 DXGI；NVIDIA 显卡在 nvidia-smi 可用时补充温度与驱动信息。"
-                        })
-                        .size(11.0)
-                        .color(p.text_dim),
                     );
                     ui.add_space(14.0);
 
@@ -128,22 +160,24 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                             .color(p.text_secondary),
                         );
                     }
+                    if !snap.hardware_gpus.is_empty() {
+                        ui.add_space(14.0);
+                        detected_adapters_list(ui, &snap);
+                    }
                 }
             });
 
             ui.add_space(14.0);
-            detected_games_card(app, ui);
+            detected_games_card(app, ui, &cache, &mut dialogs);
 
             ui.add_space(14.0);
             theme::card_frame(ui).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 widgets::section_header(ui, "手动指定其他游戏 EXE");
                 ui.label(
-                    egui::RichText::new(
-                        "优先使用 Windows 识别的高性能显卡。请填写实际存在的游戏 EXE 完整路径。",
-                    )
-                    .size(12.0)
-                    .color(p.text_secondary),
+                    egui::RichText::new("指定其他游戏使用高性能显卡，设置后需重新启动游戏生效。")
+                        .size(12.0)
+                        .color(p.text_primary),
                 );
                 ui.add_space(14.0);
                 ui.label(
@@ -167,36 +201,85 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     app.config.gpu_game_exe_path = if game.trim().is_empty() {
                         None
                     } else {
-                        Some(game)
+                        Some(game.clone())
                     };
                 }
+                let validation: Option<Result<(), String>> = if game.trim().is_empty() {
+                    None
+                } else {
+                    match cache.manual_validation.as_ref() {
+                        Some((cached, result)) if cached == &game => Some(result.clone()),
+                        _ => Some(gpu_manager::validate_game_exe_path(&game).map(|_| ())),
+                    }
+                };
+                if let Some(result) = &validation {
+                    ui.add_space(4.0);
+                    match result {
+                        Ok(()) => {
+                            ui.label(
+                                egui::RichText::new("✓ 路径有效")
+                                    .size(12.0)
+                                    .color(p.success),
+                            );
+                        }
+                        Err(error) => {
+                            ui.label(
+                                egui::RichText::new(format!("⚠ {error}"))
+                                    .size(12.0)
+                                    .color(p.danger),
+                            );
+                        }
+                    }
+                }
                 ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(
-                        "预设中的文件名只用于识别进程。设置显卡偏好需要完整路径，并在设置后重新启动游戏。",
-                    )
-                    .size(12.0)
-                    .color(p.text_secondary),
-                );
-                ui.add_space(16.0);
-
-                if ui
-                    .add_enabled(
-                        !app.action_busy
-                            && !app.is_boosting
-                            && !app.is_restoring
-                            && !app.game_scan_busy
-                            && !app.process_refresh_busy,
-                        theme::primary_button(ui, "设为高性能显卡"),
-                    )
-                    .clicked()
-                {
-                    let game = app.config.gpu_game_exe_path.clone().unwrap_or_default();
-                    app.save_config();
-                    app.start_action(ActionTarget::Gpu, move || {
-                        gpu_manager::force_discrete_gpu_for_game(&game)
+                let manual_state = if cache.manual_path == game {
+                    cache.manual_state.as_ref()
+                } else {
+                    None
+                };
+                if let Some(state) = manual_state {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("当前状态")
+                                .size(12.0)
+                                .color(p.text_secondary),
+                        );
+                        preference_badge(ui, state);
                     });
                 }
+                ui.add_space(16.0);
+
+                let busy = is_busy(app);
+                let can_set = !busy && matches!(validation, Some(Ok(())));
+                let manual_restorable = cache.manual_path == game
+                    && cache.manual_state.as_ref().is_some_and(is_high_perf_state)
+                    && cache
+                        .backup_paths
+                        .contains(&gpu_manager::normalize_gpu_path(&game));
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(can_set, theme::primary_button(ui, "设为高性能显卡"))
+                        .clicked()
+                    {
+                        let game = app.config.gpu_game_exe_path.clone().unwrap_or_default();
+                        app.save_config();
+                        app.start_action(ActionTarget::Gpu, move || {
+                            gpu_manager::force_discrete_gpu_for_game(&game)
+                        });
+                    }
+                    if manual_restorable
+                        && ui
+                            .add_enabled(!busy, theme::secondary_button(ui, "恢复原设置"))
+                            .on_hover_text("撤销为此游戏设置的高性能显卡偏好，恢复原始注册表值")
+                            .clicked()
+                    {
+                        let path = app.config.gpu_game_exe_path.clone().unwrap_or_default();
+                        app.start_action(ActionTarget::Gpu, move || {
+                            gpu_manager::restore_game_gpu_preference(&path)
+                        });
+                    }
+                });
             });
 
             ui.add_space(14.0);
@@ -217,37 +300,122 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new(
-                        "可在这里按游戏调整电源管理模式。可用选项与支持情况取决于显卡和驱动版本。",
-                    )
-                    .size(12.0)
-                    .color(p.text_secondary),
+                    egui::RichText::new("可在 NVIDIA 控制面板中按游戏调整电源管理模式。")
+                        .size(12.0)
+                        .color(p.text_primary),
                 );
             });
             ui.add_space(4.0);
         });
+
+    show_dialogs(app, ui.ctx(), &mut dialogs);
+    ui.data_mut(|data| data.insert_temp(dialog_id, dialogs));
 }
 
-fn detected_games_card(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
-    let p = theme::current(ui.ctx());
-    let busy = app.action_busy
+fn page_cache(app: &GameAcceleratorApp, ctx: &egui::Context) -> GpuPageCache {
+    let cache_id = egui::Id::new("gpu_page_cache");
+    let key = cache_key(app);
+    let now = Instant::now();
+    if let Some(mut cache) = ctx.data(|data| data.get_temp::<GpuPageCache>(cache_id)) {
+        if app.action_busy {
+            if !cache.saw_busy {
+                cache.saw_busy = true;
+                ctx.data_mut(|data| data.insert_temp(cache_id, cache.clone()));
+            }
+            return cache;
+        }
+        if !cache.saw_busy && cache.key == key && now.duration_since(cache.updated) < CACHE_TTL {
+            return cache;
+        }
+    }
+
+    let manual_path = app.config.gpu_game_exe_path.clone().unwrap_or_default();
+    let detected_states = app
+        .detected_games
+        .iter()
+        .map(|game| gpu_manager::read_game_gpu_preference(&game.exe_path.to_string_lossy()))
+        .collect();
+    let manual_state = if manual_path.trim().is_empty() {
+        None
+    } else {
+        Some(gpu_manager::read_game_gpu_preference(&manual_path))
+    };
+    let manual_validation = if manual_path.trim().is_empty() {
+        None
+    } else {
+        Some((
+            manual_path.clone(),
+            gpu_manager::validate_game_exe_path(&manual_path).map(|_| ()),
+        ))
+    };
+    let cache = GpuPageCache {
+        key,
+        updated: now,
+        saw_busy: app.action_busy,
+        manual_path,
+        detected_states,
+        manual_state,
+        manual_validation,
+        backup_paths: gpu_manager::gpu_preference_backup_paths(),
+        last_batch: gpu_manager::last_gpu_batch_summary(),
+    };
+    ctx.data_mut(|data| data.insert_temp(cache_id, cache.clone()));
+    cache
+}
+
+fn cache_key(app: &GameAcceleratorApp) -> String {
+    let mut key = String::new();
+    key.push_str(app.gpu_status.as_deref().unwrap_or(""));
+    key.push('\u{1f}');
+    key.push_str(app.config.gpu_game_exe_path.as_deref().unwrap_or(""));
+    key.push('\u{1f}');
+    let mut high_perf: Vec<&String> = app.high_perf_gpu_paths.iter().collect();
+    high_perf.sort();
+    for path in high_perf {
+        key.push_str(path);
+        key.push('\n');
+    }
+    key.push('\u{1f}');
+    for game in &app.detected_games {
+        key.push_str(&game.exe_path.to_string_lossy());
+        key.push('\n');
+    }
+    key
+}
+
+fn is_busy(app: &GameAcceleratorApp) -> bool {
+    app.action_busy
         || app.is_boosting
         || app.is_restoring
         || app.game_scan_busy
-        || app.process_refresh_busy;
-    let configured: Vec<bool> = app
+        || app.process_refresh_busy
+}
+
+fn detected_games_card(
+    app: &mut GameAcceleratorApp,
+    ui: &mut egui::Ui,
+    cache: &GpuPageCache,
+    dialogs: &mut GpuDialogs,
+) {
+    let p = theme::current(ui.ctx());
+    let busy = is_busy(app);
+    let pending_paths: Vec<String> = app
         .detected_games
         .iter()
-        .map(|game| {
-            let key = gpu_manager::normalize_gpu_path(&game.exe_path.to_string_lossy());
-            app.high_perf_gpu_paths.contains(&key)
+        .enumerate()
+        .filter(|(index, _)| {
+            !cache
+                .detected_states
+                .get(*index)
+                .is_some_and(is_high_perf_state)
         })
+        .map(|(_, game)| game.exe_path.display().to_string())
         .collect();
-    let has_pending = configured.iter().any(|&configured| !configured);
+    let has_pending = !pending_paths.is_empty();
 
     let mut rescan = false;
-    let mut apply_all = false;
     let mut apply_one: Option<usize> = None;
+    let mut restore_one: Option<usize> = None;
 
     theme::card_frame(ui).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
@@ -258,7 +426,11 @@ fn detected_games_card(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     .strong()
                     .color(p.text_primary),
             );
-            widgets::status_badge(ui, &format!("{} 个", configured.len()), p.accent_text);
+            widgets::status_badge(
+                ui,
+                &format!("{} 个", app.detected_games.len()),
+                p.accent_text,
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let rescan_button =
                     theme::secondary_button(ui, "重新扫描").min_size(egui::vec2(84.0, 30.0));
@@ -273,10 +445,21 @@ fn detected_games_card(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     theme::primary_button(ui, "全部设为高性能").min_size(egui::vec2(124.0, 30.0));
                 if ui
                     .add_enabled(!busy && has_pending, all_button)
-                    .on_hover_text("为所有尚未配置的游戏设置 Windows 高性能显卡首选项")
+                    .on_hover_text("为所有尚未设为高性能的游戏选择 Windows 高性能显卡")
                     .clicked()
                 {
-                    apply_all = true;
+                    dialogs.apply_all_paths = Some(pending_paths.clone());
+                }
+                if let Some(summary) = &cache.last_batch {
+                    let undo_button = theme::secondary_button(ui, "撤销上次批量")
+                        .min_size(egui::vec2(108.0, 30.0));
+                    if ui
+                        .add_enabled(!busy, undo_button)
+                        .on_hover_text("查看并撤销上次批量设置的原始 GPU 偏好")
+                        .clicked()
+                    {
+                        dialogs.undo_batch = Some(summary.clone());
+                    }
                 }
             });
         });
@@ -301,10 +484,13 @@ fn detected_games_card(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
             );
         } else {
             for (index, game) in app.detected_games.iter().enumerate() {
-                let is_configured = configured[index];
+                let state = cache.detected_states.get(index);
+                let high_perf = state.is_some_and(is_high_perf_state);
                 let path_text = game.exe_path.display().to_string();
+                let normalized = gpu_manager::normalize_gpu_path(&path_text);
+                let has_backup = cache.backup_paths.contains(&normalized);
                 ui.horizontal(|ui| {
-                    let right_width = 116.0;
+                    let right_width = 236.0;
                     let left_width = (ui.available_width() - right_width - 10.0).max(120.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(left_width, 44.0),
@@ -326,7 +512,7 @@ fn detected_games_card(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                             });
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(&path_text).size(10.5).color(p.text_dim),
+                                    egui::RichText::new(&path_text).size(11.5).color(p.text_dim),
                                 )
                                 .truncate(),
                             )
@@ -334,9 +520,17 @@ fn detected_games_card(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                         },
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if is_configured {
-                            configured_badge(ui, p.success);
-                        } else {
+                        if high_perf && has_backup {
+                            let button = theme::secondary_button(ui, "恢复原设置")
+                                .min_size(egui::vec2(96.0, 30.0));
+                            if ui
+                                .add_enabled(!busy, button)
+                                .on_hover_text("撤销为此游戏设置的高性能显卡偏好，恢复原始注册表值")
+                                .clicked()
+                            {
+                                restore_one = Some(index);
+                            }
+                        } else if !high_perf {
                             let button = theme::secondary_button(ui, "设为高性能")
                                 .min_size(egui::vec2(98.0, 30.0));
                             if ui
@@ -347,12 +541,21 @@ fn detected_games_card(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                                 apply_one = Some(index);
                             }
                         }
+                        if let Some(state) = state {
+                            preference_badge(ui, state);
+                        }
                     });
                 });
                 if index + 1 < app.detected_games.len() {
                     ui.add_space(8.0);
                 }
             }
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new("设置后需重新启动游戏生效。")
+                    .size(12.0)
+                    .color(p.text_primary),
+            );
         }
     });
 
@@ -370,17 +573,140 @@ fn detected_games_card(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
             });
         }
     }
-    if apply_all {
-        let pending_paths: Vec<String> = app
+    if let Some(index) = restore_one {
+        if let Some(path) = app
             .detected_games
-            .iter()
-            .zip(configured.iter())
-            .filter(|(_, is_configured)| !**is_configured)
-            .map(|(game, _)| game.exe_path.display().to_string())
-            .collect();
-        app.start_action(ActionTarget::Gpu, move || {
-            gpu_manager::force_discrete_gpu_for_games(&pending_paths)
-        });
+            .get(index)
+            .map(|game| game.exe_path.display().to_string())
+        {
+            app.start_action(ActionTarget::Gpu, move || {
+                gpu_manager::restore_game_gpu_preference(&path)
+            });
+        }
+    }
+}
+
+fn show_dialogs(app: &mut GameAcceleratorApp, ctx: &egui::Context, dialogs: &mut GpuDialogs) {
+    let p = theme::current(ctx);
+    if let Some(paths) = dialogs.apply_all_paths.clone() {
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("确认批量设置高性能显卡")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                widgets::notice(
+                    ui,
+                    &format!(
+                        "将为以下 {} 个游戏设置 Windows 高性能显卡首选项，设置后需重新启动游戏生效。已设高性能的游戏不会重复设置。",
+                        paths.len()
+                    ),
+                    p.warning,
+                );
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .max_height(200.0)
+                    .show(ui, |ui| {
+                        for path in &paths {
+                            ui.label(
+                                egui::RichText::new(path).size(12.0).color(p.text_secondary),
+                            );
+                        }
+                    });
+                ui.add_space(16.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    confirm = ui
+                        .add_enabled(!is_busy(app), theme::primary_button(ui, "确认设置"))
+                        .clicked();
+                    cancel = ui.add(theme::secondary_button(ui, "取消")).clicked();
+                });
+            });
+        if confirm && !is_busy(app) {
+            let paths_to_apply = paths;
+            app.start_action(ActionTarget::Gpu, move || {
+                gpu_manager::force_discrete_gpu_for_games(&paths_to_apply)
+            });
+            dialogs.apply_all_paths = None;
+        } else if cancel || !open {
+            dialogs.apply_all_paths = None;
+        }
+    }
+
+    if let Some(summary) = dialogs.undo_batch.clone() {
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("确认撤销批量设置")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                widgets::notice(
+                    ui,
+                    &format!(
+                        "将撤销上次批量设置，恢复以下 {} 个游戏的原始 GPU 偏好；已被其他程序修改的游戏会被跳过，不会覆盖当前设置。",
+                        summary.count
+                    ),
+                    p.warning,
+                );
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .max_height(200.0)
+                    .show(ui, |ui| {
+                        for path in &summary.paths {
+                            ui.label(
+                                egui::RichText::new(path).size(12.0).color(p.text_secondary),
+                            );
+                        }
+                    });
+                ui.add_space(16.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    confirm = ui
+                        .add_enabled(!is_busy(app), theme::primary_button(ui, "确认撤销"))
+                        .clicked();
+                    cancel = ui.add(theme::secondary_button(ui, "取消")).clicked();
+                });
+            });
+        if confirm && !is_busy(app) {
+            app.start_action(ActionTarget::Gpu, gpu_manager::undo_last_gpu_batch);
+            dialogs.undo_batch = None;
+        } else if cancel || !open {
+            dialogs.undo_batch = None;
+        }
+    }
+}
+
+fn is_high_perf_state(state: &Result<GpuPreferenceState, String>) -> bool {
+    matches!(state, Ok(GpuPreferenceState::HighPerformance))
+}
+
+fn preference_badge(ui: &mut egui::Ui, state: &Result<GpuPreferenceState, String>) {
+    let p = theme::current(ui.ctx());
+    match state {
+        Ok(GpuPreferenceState::HighPerformance) => configured_badge(ui, p.success),
+        Ok(GpuPreferenceState::PowerSaving) => {
+            widgets::status_badge(ui, GpuPreferenceState::PowerSaving.label(), p.warning);
+        }
+        Ok(GpuPreferenceState::WindowsDefault) => {
+            widgets::status_badge(
+                ui,
+                GpuPreferenceState::WindowsDefault.label(),
+                p.text_secondary,
+            );
+        }
+        Ok(GpuPreferenceState::Custom) => {
+            widgets::status_badge(ui, GpuPreferenceState::Custom.label(), p.accent_text);
+        }
+        Ok(GpuPreferenceState::UnsupportedType) => {
+            widgets::status_badge(ui, GpuPreferenceState::UnsupportedType.label(), p.danger);
+        }
+        Err(_) => {
+            widgets::status_badge(ui, "读取失败", p.danger);
+        }
     }
 }
 
@@ -415,7 +741,7 @@ fn configured_badge(ui: &mut egui::Ui, color: egui::Color32) {
                     );
                 };
                 let draw_label = |ui: &mut egui::Ui| {
-                    ui.label(egui::RichText::new("已设高性能").size(11.0).color(color));
+                    ui.label(egui::RichText::new("已设高性能").size(11.5).color(color));
                 };
                 if ui.layout().main_dir() == egui::Direction::RightToLeft {
                     // The parent row places the first widget on the right.
@@ -427,6 +753,72 @@ fn configured_badge(ui: &mut egui::Ui, color: egui::Color32) {
                 }
             });
         });
+}
+
+fn detected_adapters_list(ui: &mut egui::Ui, snap: &SystemStats) {
+    let p = theme::current(ui.ctx());
+    let gpus = &snap.hardware_gpus;
+    if gpus.is_empty() {
+        return;
+    }
+    if gpus.len() > 1 {
+        ui.label(
+            egui::RichText::new(format!("检测到 {} 块显卡", gpus.len()))
+                .size(12.5)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(4.0);
+    }
+    let any_primary = gpus.iter().any(|gpu| gpu.is_primary);
+    for (index, gpu) in gpus.iter().enumerate() {
+        if index > 0 {
+            ui.add_space(4.0);
+        }
+        let monitored = if any_primary {
+            gpu.is_primary
+        } else {
+            gpu.name == snap.gpu_name
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(if gpu.name.is_empty() {
+                    "未识别显卡"
+                } else {
+                    &gpu.name
+                })
+                .size(12.5)
+                .strong()
+                .color(p.text_primary),
+            );
+            if monitored {
+                widgets::status_badge(ui, "当前监控", p.accent_text);
+            }
+            let mut details = vec![format!("专用显存 {}", format_vram(gpu.dedicated_vram_mb))];
+            let version = gpu.driver_version.trim();
+            if !version.is_empty() {
+                details.push(format!("驱动 {version}"));
+            }
+            ui.label(
+                egui::RichText::new(details.join(" · "))
+                    .size(12.0)
+                    .color(p.text_secondary),
+            );
+        });
+    }
+}
+
+fn format_vram(mb: u64) -> String {
+    if mb >= 1024 {
+        let gb = mb as f64 / 1024.0;
+        if (gb - gb.round()).abs() < 0.05 {
+            format!("{gb:.0} GB")
+        } else {
+            format!("{gb:.1} GB")
+        }
+    } else {
+        format!("{mb} MB")
+    }
 }
 
 fn gpu_metric(ui: &mut egui::Ui, value: &str, label: &str) {

@@ -24,7 +24,47 @@ pub struct StartupItem {
     pub enabled: bool,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(any(windows, test))]
+const RUN_SUBKEY_WOW64: &str = r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(any(windows, test))]
+const APPROVED_RUN_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+#[cfg(any(windows, test))]
+const APPROVED_RUN32_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32";
+
+#[cfg(any(windows, test))]
+fn run_subkey(registry_view_wow64: bool) -> &'static str {
+    if registry_view_wow64 {
+        RUN_SUBKEY_WOW64
+    } else {
+        RUN_SUBKEY
+    }
+}
+
+#[cfg(any(windows, test))]
+fn approval_subkey(registry_view_wow64: bool) -> &'static str {
+    if registry_view_wow64 {
+        APPROVED_RUN32_SUBKEY
+    } else {
+        APPROVED_RUN_SUBKEY
+    }
+}
+
+/// Registry sources enumerated by `list_startup_items`: both user and machine
+/// scopes, each in the native view and the 32-bit WOW6432Node view. The view
+/// flag selects the matching StartupApproved map.
+#[cfg(any(windows, test))]
+const STARTUP_SOURCES: [(StartupScope, bool); 4] = [
+    (StartupScope::CurrentUser, false),
+    (StartupScope::CurrentUser, true),
+    (StartupScope::LocalMachine, false),
+    (StartupScope::LocalMachine, true),
+];
+
+#[cfg(any(windows, test))]
 fn scope_rank(scope: StartupScope) -> u8 {
     match scope {
         StartupScope::CurrentUser => 0,
@@ -310,6 +350,35 @@ fn read_approval_map(
     approvals
 }
 
+#[cfg(any(windows, test))]
+fn build_startup_item(
+    name: String,
+    command: String,
+    approval: Option<&[u8]>,
+    scope: StartupScope,
+    registry_view_wow64: bool,
+) -> StartupItem {
+    let exe_path = extract_command_exe(&command);
+    StartupItem {
+        name,
+        command,
+        exe_path,
+        scope,
+        registry_view_wow64,
+        enabled: is_approved_enabled(approval),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn sort_startup_items(items: &mut [StartupItem]) {
+    items.sort_by(|a, b| {
+        scope_rank(a.scope)
+            .cmp(&scope_rank(b.scope))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.registry_view_wow64.cmp(&b.registry_view_wow64))
+    });
+}
+
 #[cfg(windows)]
 fn collect_startup_items(
     root: RegistryKey,
@@ -330,16 +399,14 @@ fn collect_startup_items(
             continue;
         }
         let command = decode_utf16_nul(&data);
-        let enabled = is_approved_enabled(approvals.get(&name.to_lowercase()).map(Vec::as_slice));
-        let exe_path = extract_command_exe(&command);
-        out.push(StartupItem {
+        let approval = approvals.get(&name.to_lowercase()).map(Vec::as_slice);
+        out.push(build_startup_item(
             name,
             command,
-            exe_path,
+            approval,
             scope,
             registry_view_wow64,
-            enabled,
-        });
+        ));
     }
 }
 
@@ -350,44 +417,22 @@ pub fn list_startup_items() -> Result<Vec<StartupItem>, String> {
     {
         use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
-        const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-        const RUN_SUBKEY_WOW64: &str = r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
-        const APPROVED_RUN: &str =
-            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-        const APPROVED_RUN32: &str =
-            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32";
-
         let mut items = Vec::new();
-        collect_startup_items(
-            HKEY_CURRENT_USER,
-            RUN_SUBKEY,
-            APPROVED_RUN,
-            StartupScope::CurrentUser,
-            false,
-            &mut items,
-        );
-        collect_startup_items(
-            HKEY_LOCAL_MACHINE,
-            RUN_SUBKEY,
-            APPROVED_RUN,
-            StartupScope::LocalMachine,
-            false,
-            &mut items,
-        );
-        collect_startup_items(
-            HKEY_LOCAL_MACHINE,
-            RUN_SUBKEY_WOW64,
-            APPROVED_RUN32,
-            StartupScope::LocalMachine,
-            true,
-            &mut items,
-        );
-        items.sort_by(|a, b| {
-            scope_rank(a.scope)
-                .cmp(&scope_rank(b.scope))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                .then_with(|| a.registry_view_wow64.cmp(&b.registry_view_wow64))
-        });
+        for &(scope, registry_view_wow64) in &STARTUP_SOURCES {
+            let root = match scope {
+                StartupScope::CurrentUser => HKEY_CURRENT_USER,
+                StartupScope::LocalMachine => HKEY_LOCAL_MACHINE,
+            };
+            collect_startup_items(
+                root,
+                run_subkey(registry_view_wow64),
+                approval_subkey(registry_view_wow64),
+                scope,
+                registry_view_wow64,
+                &mut items,
+            );
+        }
+        sort_startup_items(&mut items);
         Ok(items)
     }
     #[cfg(not(windows))]
@@ -442,11 +487,7 @@ pub fn set_startup_enabled(item: &StartupItem, enable: bool) -> Result<String, S
         } else {
             KEY_WRITE
         };
-        let subkey = if item.registry_view_wow64 {
-            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32"
-        } else {
-            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
-        };
+        let subkey = approval_subkey(item.registry_view_wow64);
         let subkey = wide_null(subkey);
         let mut key: RegistryKey = std::ptr::null_mut();
         let mut disposition = 0u32;
@@ -612,6 +653,116 @@ mod tests {
         assert_eq!(disabled[0], 0x03);
         assert_eq!(&disabled[1..4], &[0, 0, 0]);
         assert!(!is_approved_enabled(Some(&disabled)));
+    }
+
+    #[test]
+    fn startup_sources_include_user_and_machine_32bit_views() {
+        assert_eq!(
+            STARTUP_SOURCES,
+            [
+                (StartupScope::CurrentUser, false),
+                (StartupScope::CurrentUser, true),
+                (StartupScope::LocalMachine, false),
+                (StartupScope::LocalMachine, true),
+            ]
+        );
+        assert_eq!(
+            run_subkey(false),
+            r"Software\Microsoft\Windows\CurrentVersion\Run"
+        );
+        assert_eq!(
+            run_subkey(true),
+            r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"
+        );
+        assert_eq!(
+            approval_subkey(false),
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+        );
+        assert_eq!(
+            approval_subkey(true),
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32"
+        );
+    }
+
+    #[test]
+    fn startup_item_uses_approval_and_preserves_scope_and_view() {
+        let disabled = build_startup_item(
+            "Legacy User App".to_string(),
+            r"C:\Legacy\app.exe /min".to_string(),
+            Some(&[0x03, 0, 0, 0]),
+            StartupScope::CurrentUser,
+            true,
+        );
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.scope, StartupScope::CurrentUser);
+        assert!(disabled.registry_view_wow64);
+
+        let enabled = build_startup_item(
+            "Legacy Machine App".to_string(),
+            r"C:\Legacy\machine.exe /min".to_string(),
+            None,
+            StartupScope::LocalMachine,
+            true,
+        );
+        assert!(enabled.enabled);
+        assert_eq!(enabled.scope, StartupScope::LocalMachine);
+        assert!(enabled.registry_view_wow64);
+    }
+
+    #[test]
+    fn sorting_orders_scope_name_and_view_without_merging_views() {
+        let mut items = vec![
+            build_startup_item(
+                "beta".to_string(),
+                String::new(),
+                None,
+                StartupScope::LocalMachine,
+                true,
+            ),
+            build_startup_item(
+                "Alpha".to_string(),
+                String::new(),
+                None,
+                StartupScope::LocalMachine,
+                false,
+            ),
+            build_startup_item(
+                "beta".to_string(),
+                String::new(),
+                None,
+                StartupScope::LocalMachine,
+                false,
+            ),
+            build_startup_item(
+                "Alpha".to_string(),
+                String::new(),
+                None,
+                StartupScope::CurrentUser,
+                true,
+            ),
+            build_startup_item(
+                "alpha".to_string(),
+                String::new(),
+                None,
+                StartupScope::CurrentUser,
+                false,
+            ),
+        ];
+        sort_startup_items(&mut items);
+        let order: Vec<(StartupScope, bool, &str)> = items
+            .iter()
+            .map(|item| (item.scope, item.registry_view_wow64, item.name.as_str()))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (StartupScope::CurrentUser, false, "alpha"),
+                (StartupScope::CurrentUser, true, "Alpha"),
+                (StartupScope::LocalMachine, false, "Alpha"),
+                (StartupScope::LocalMachine, false, "beta"),
+                (StartupScope::LocalMachine, true, "beta"),
+            ]
+        );
     }
 
     #[cfg(windows)]

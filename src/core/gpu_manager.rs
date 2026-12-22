@@ -1,8 +1,7 @@
 use crate::core::command;
+use crate::core::gpu_preferences;
 use std::collections::HashSet;
-use std::path::Path;
-#[cfg(any(windows, test))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct GpuInfo {
     pub name: String,
@@ -11,6 +10,36 @@ pub struct GpuInfo {
     pub memory_used_mb: u64,
     pub memory_total_mb: u64,
     pub driver_version: String,
+}
+
+/// Current Windows graphics preference state for a game executable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum GpuPreferenceState {
+    HighPerformance,
+    PowerSaving,
+    WindowsDefault,
+    Custom,
+    UnsupportedType,
+}
+
+impl GpuPreferenceState {
+    pub fn label(self) -> &'static str {
+        match self {
+            GpuPreferenceState::HighPerformance => "已设高性能",
+            GpuPreferenceState::PowerSaving => "省电",
+            GpuPreferenceState::WindowsDefault => "系统默认",
+            GpuPreferenceState::Custom => "自定义",
+            GpuPreferenceState::UnsupportedType => "暂不支持的值类型",
+        }
+    }
+}
+
+/// Description of the most recent batch GPU preference write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuBatchSummary {
+    pub count: usize,
+    pub paths: Vec<String>,
 }
 
 fn validate_gpu(gpu: GpuInfo) -> Option<GpuInfo> {
@@ -86,7 +115,6 @@ pub fn get_gpu_info(include_static: bool) -> Vec<GpuInfo> {
 }
 
 /// Graphics preferences use the full executable path as the value name.
-#[cfg(any(windows, test))]
 pub fn validate_game_exe_path(game_exe: &str) -> Result<PathBuf, String> {
     let trimmed = game_exe.trim();
     let trimmed = trimmed
@@ -125,76 +153,12 @@ pub fn validate_game_exe_path(game_exe: &str) -> Result<PathBuf, String> {
 pub fn force_discrete_gpu_for_game(game_exe: &str) -> Result<String, String> {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-        use windows_sys::Win32::System::Registry::{
-            RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
-            REG_SZ,
-        };
-
-        const REG_OPTION_NON_VOLATILE: u32 = 0;
-        const PREFS_SUBKEY: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
-
-        let executable = validate_game_exe_path(game_exe)?;
-        let executable = executable
-            .to_str()
-            .ok_or_else(|| "游戏路径无法编码".to_string())?;
-        let subkey: Vec<u16> = PREFS_SUBKEY
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let mut key: windows_sys::Win32::System::Registry::HKEY = std::ptr::null_mut();
-        let mut disposition = 0u32;
-        // SAFETY: `subkey` is NUL-terminated UTF-16 and outlives the call,
-        // optional pointers are null, and `key` is a valid out-pointer that is
-        // closed by `RegKeyGuard` on every exit path.
-        let status = unsafe {
-            RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                subkey.as_ptr(),
-                0,
-                std::ptr::null(),
-                REG_OPTION_NON_VOLATILE,
-                KEY_QUERY_VALUE | KEY_SET_VALUE,
-                std::ptr::null(),
-                &mut key,
-                &mut disposition,
-            )
-        };
-        if status != ERROR_SUCCESS {
-            return Err(format!(
-                "无法打开 GPU 首选项注册表项：{}",
-                std::io::Error::from_raw_os_error(status as i32)
-            ));
-        }
-        let key = RegKeyGuard(key);
-        let name: Vec<u16> = executable
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let existing = read_reg_string_value(key.0, &name)?;
-        let merged = merge_high_perf_preference(existing.as_deref());
-        let data: Vec<u16> = merged.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: `key.0` is an open key with set access, `name` is
-        // NUL-terminated UTF-16, and `data` is a readable UTF-16 buffer passed
-        // with its exact byte length as a REG_SZ payload.
-        let status = unsafe {
-            RegSetValueExW(
-                key.0,
-                name.as_ptr(),
-                0,
-                REG_SZ,
-                data.as_ptr().cast::<u8>(),
-                (data.len() * 2) as u32,
-            )
-        };
-        if status != ERROR_SUCCESS {
-            return Err(format!(
-                "设置游戏 GPU 首选项失败：{}",
-                std::io::Error::from_raw_os_error(status as i32)
-            ));
-        }
+        let store_path = gpu_preferences::backup_path();
+        let mut store = gpu_preferences::load_store(&store_path);
+        let entry = apply_game_gpu_preference(game_exe, &mut store, &store_path, false)?;
         Ok(format!(
-            "已设置「{executable}」优先使用高性能 GPU，重新启动游戏后使用"
+            "已设置「{}」优先使用高性能 GPU，需重新启动游戏生效",
+            entry.source_path
         ))
     }
     #[cfg(not(windows))]
@@ -207,7 +171,7 @@ pub fn force_discrete_gpu_for_game(game_exe: &str) -> Result<String, String> {
 /// Preserve unrelated preference tokens from an existing `REG_SZ` value while
 /// forcing `GpuPreference=2` in place (or appending it when absent).
 #[cfg(any(windows, test))]
-fn merge_high_perf_preference(existing: Option<&str>) -> String {
+pub(crate) fn merge_high_perf_preference(existing: Option<&str>) -> String {
     const PREFERENCE_TOKEN: &str = "GpuPreference=2";
 
     let mut tokens = Vec::new();
@@ -239,14 +203,99 @@ fn merge_high_perf_preference(existing: Option<&str>) -> String {
     merged
 }
 
-/// Read an existing `REG_SZ` value for `name`. Absent values return `Ok(None)`.
-/// Other value types, oversized payloads, and unexpected errors are reported
-/// instead of being overwritten silently.
 #[cfg(windows)]
-fn read_reg_string_value(
+const PREFS_SUBKEY: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
+
+#[cfg(windows)]
+fn wide_string(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Open the graphics preference key for reading and writing, creating it when
+/// it does not exist yet.
+#[cfg(windows)]
+fn open_prefs_key_create() -> Result<RegKeyGuard, String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCreateKeyExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
+    };
+
+    const REG_OPTION_NON_VOLATILE: u32 = 0;
+
+    let subkey = wide_string(PREFS_SUBKEY);
+    let mut key: HKEY = std::ptr::null_mut();
+    let mut disposition = 0u32;
+    // SAFETY: `subkey` is NUL-terminated UTF-16 and outlives the call,
+    // optional pointers are null, and `key` is a valid out-pointer that is
+    // closed by `RegKeyGuard` on every exit path.
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut key,
+            &mut disposition,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(format!(
+            "无法打开 GPU 首选项注册表项：{}",
+            std::io::Error::from_raw_os_error(status as i32)
+        ));
+    }
+    Ok(RegKeyGuard(key))
+}
+
+#[cfg(windows)]
+fn open_prefs_key_read() -> Result<Option<RegKeyGuard>, String> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+    };
+
+    let subkey = wide_string(PREFS_SUBKEY);
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: `subkey` is NUL-terminated UTF-16 and outlives the call, and
+    // `key` is a valid out-pointer. The guard closes the key on every exit.
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != ERROR_SUCCESS {
+        return Err(format!(
+            "无法打开 GPU 首选项注册表项：{}",
+            std::io::Error::from_raw_os_error(status as i32)
+        ));
+    }
+    Ok(Some(RegKeyGuard(key)))
+}
+
+#[cfg(windows)]
+enum RegValueRead {
+    Absent,
+    String(String),
+    UnsupportedType(u32),
+}
+
+/// Read an arbitrary registry value for `name`, distinguishing absence from
+/// unsupported types instead of overwriting them.
+#[cfg(windows)]
+fn read_reg_value(
     key: windows_sys::Win32::System::Registry::HKEY,
     name: &[u16],
-) -> Result<Option<String>, String> {
+) -> Result<RegValueRead, String> {
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{RegQueryValueExW, REG_SZ};
 
@@ -265,7 +314,7 @@ fn read_reg_string_value(
         )
     };
     if status == ERROR_FILE_NOT_FOUND {
-        return Ok(None);
+        return Ok(RegValueRead::Absent);
     }
     if status != ERROR_SUCCESS {
         return Err(format!(
@@ -274,10 +323,7 @@ fn read_reg_string_value(
         ));
     }
     if value_type != REG_SZ {
-        return Err(format!(
-            "现有 GPU 首选项不是字符串类型（类型 {}），已停止覆盖",
-            value_type
-        ));
+        return Ok(RegValueRead::UnsupportedType(value_type));
     }
     if !required_bytes.is_multiple_of(2) {
         return Err(format!(
@@ -289,7 +335,7 @@ fn read_reg_string_value(
         return Err("现有 GPU 首选项内容过长，已停止覆盖".to_string());
     }
     if required_bytes == 0 {
-        return Ok(Some(String::new()));
+        return Ok(RegValueRead::String(String::new()));
     }
     let units = (required_bytes as usize).div_ceil(2);
     let mut data = vec![0u16; units];
@@ -321,10 +367,7 @@ fn read_reg_string_value(
         ));
     }
     if value_type != REG_SZ {
-        return Err(format!(
-            "现有 GPU 首选项不是字符串类型（类型 {}），已停止覆盖",
-            value_type
-        ));
+        return Ok(RegValueRead::UnsupportedType(value_type));
     }
     if !written_bytes.is_multiple_of(2) {
         return Err(format!(
@@ -337,7 +380,86 @@ fn read_reg_string_value(
         .iter()
         .position(|&unit| unit == 0)
         .unwrap_or(written);
-    Ok(Some(String::from_utf16_lossy(&data[..len])))
+    Ok(RegValueRead::String(String::from_utf16_lossy(&data[..len])))
+}
+
+/// Read an existing `REG_SZ` value for `name`. Absent values return `Ok(None)`.
+/// Other value types, oversized payloads, and unexpected errors are reported
+/// instead of being overwritten silently.
+#[cfg(windows)]
+fn read_reg_string_value(
+    key: windows_sys::Win32::System::Registry::HKEY,
+    name: &[u16],
+) -> Result<Option<String>, String> {
+    match read_reg_value(key, name)? {
+        RegValueRead::Absent => Ok(None),
+        RegValueRead::String(value) => Ok(Some(value)),
+        RegValueRead::UnsupportedType(value_type) => Err(format!(
+            "现有 GPU 首选项不是字符串类型（类型 {}），已停止覆盖",
+            value_type
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn write_reg_sz_value(
+    key: windows_sys::Win32::System::Registry::HKEY,
+    name: &[u16],
+    value: &str,
+) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{RegSetValueExW, REG_SZ};
+
+    let data = wide_string(value);
+    // SAFETY: `key` is an open key with set access, `name` is NUL-terminated
+    // UTF-16, and `data` is a readable UTF-16 buffer passed with its exact
+    // byte length as a REG_SZ payload.
+    let status = unsafe {
+        RegSetValueExW(
+            key,
+            name.as_ptr(),
+            0,
+            REG_SZ,
+            data.as_ptr().cast::<u8>(),
+            (data.len() * 2) as u32,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(format!(
+            "设置游戏 GPU 首选项失败：{}",
+            std::io::Error::from_raw_os_error(status as i32)
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn delete_reg_value(
+    key: windows_sys::Win32::System::Registry::HKEY,
+    name: &[u16],
+) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::RegDeleteValueW;
+
+    // SAFETY: `key` is an open key with set access and `name` is
+    // NUL-terminated UTF-16.
+    let status = unsafe { RegDeleteValueW(key, name.as_ptr()) };
+    if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    Err(format!(
+        "删除游戏 GPU 首选项失败：{}",
+        std::io::Error::from_raw_os_error(status as i32)
+    ))
+}
+
+#[cfg(windows)]
+fn read_reg_value_for_name(name: &str) -> Result<RegValueRead, String> {
+    let wide_name = wide_string(name);
+    let Some(key) = open_prefs_key_read()? else {
+        return Ok(RegValueRead::Absent);
+    };
+    read_reg_value(key.0, &wide_name)
 }
 
 /// Normalize a Windows graphics preference value name (a full executable
@@ -359,11 +481,163 @@ pub fn normalize_gpu_path(path: &str) -> String {
 }
 
 #[cfg(any(windows, test))]
-fn is_high_perf_preference(value: &str) -> bool {
+fn parse_gpu_preference_values(value: &str) -> Option<Vec<&str>> {
+    let mut values = Vec::new();
+    for segment in value.split(';') {
+        let token = segment.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+        if token.is_empty() {
+            continue;
+        }
+        let (key, raw_value) = token.split_once('=')?;
+        if key.trim().eq_ignore_ascii_case("gpupreference") {
+            values.push(raw_value.trim());
+        }
+    }
+    Some(values)
+}
+
+/// Classify a `UserGpuPreferences` REG_SZ string. Absent values and values
+/// without a `GpuPreference` token count as the Windows default.
+#[cfg(any(windows, test))]
+pub fn classify_gpu_preference(value: Option<&str>) -> GpuPreferenceState {
+    let Some(value) = value else {
+        return GpuPreferenceState::WindowsDefault;
+    };
+    let Some(values) = parse_gpu_preference_values(value) else {
+        return GpuPreferenceState::Custom;
+    };
+    let Some(first) = values.first().copied() else {
+        return GpuPreferenceState::WindowsDefault;
+    };
+    if values
+        .iter()
+        .any(|candidate| !candidate.eq_ignore_ascii_case(first))
+    {
+        return GpuPreferenceState::Custom;
+    }
+    match first {
+        "2" if is_high_perf_preference(value) => GpuPreferenceState::HighPerformance,
+        "1" => GpuPreferenceState::PowerSaving,
+        "0" => GpuPreferenceState::WindowsDefault,
+        _ => GpuPreferenceState::Custom,
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn is_high_perf_preference(value: &str) -> bool {
     value.split(';').any(|part| {
         part.trim_matches(|c: char| c.is_whitespace() || c == '\0')
             .eq_ignore_ascii_case("GpuPreference=2")
     })
+}
+
+#[cfg(windows)]
+fn apply_game_gpu_preference(
+    game_exe: &str,
+    store: &mut gpu_preferences::GpuPreferenceBackupStore,
+    store_path: &Path,
+    record_batch: bool,
+) -> Result<gpu_preferences::GpuPreferenceBackupEntry, String> {
+    let executable_path = validate_game_exe_path(game_exe)?;
+    let executable = executable_path
+        .to_str()
+        .ok_or_else(|| "游戏路径无法编码".to_string())?
+        .to_string();
+    let key_name = normalize_gpu_path(&executable);
+    let wide_name = wide_string(&executable);
+    let key = open_prefs_key_create()?;
+    let existing = read_reg_string_value(key.0, &wide_name)?;
+    let applied = merge_high_perf_preference(existing.as_deref());
+    let previous = match store.entry(&key_name) {
+        Some(entry) if existing.as_deref() == Some(entry.applied.as_str()) => {
+            entry.previous.clone()
+        }
+        _ => existing,
+    };
+    let entry = gpu_preferences::GpuPreferenceBackupEntry {
+        path: key_name.clone(),
+        source_path: executable,
+        previous,
+        applied: applied.clone(),
+    };
+    let prior_entry = store.entry(&key_name).cloned();
+    let prior_batch_len = store.batch_items.len();
+    store.upsert_entry(entry.clone());
+    if record_batch {
+        store.batch_items.push(entry.clone());
+    }
+    if let Err(error) = gpu_preferences::save_store(store_path, store) {
+        restore_store_entry(store, &key_name, prior_entry);
+        if record_batch {
+            store.batch_items.truncate(prior_batch_len);
+        }
+        return Err(format!("保存 GPU 偏好备份失败：{error}，已停止修改"));
+    }
+    if let Err(error) = write_reg_sz_value(key.0, &wide_name, &applied) {
+        restore_store_entry(store, &key_name, prior_entry);
+        if record_batch {
+            store.batch_items.truncate(prior_batch_len);
+        }
+        let _ = gpu_preferences::save_store(store_path, store);
+        return Err(error);
+    }
+    Ok(entry)
+}
+
+#[cfg(windows)]
+fn restore_store_entry(
+    store: &mut gpu_preferences::GpuPreferenceBackupStore,
+    key_name: &str,
+    prior_entry: Option<gpu_preferences::GpuPreferenceBackupEntry>,
+) {
+    if let Some(entry) = prior_entry {
+        store.upsert_entry(entry);
+    } else {
+        store.remove_entry(key_name);
+    }
+}
+
+#[cfg(windows)]
+fn entry_registry_name(entry: &gpu_preferences::GpuPreferenceBackupEntry) -> &str {
+    if entry.source_path.trim().is_empty() {
+        &entry.path
+    } else {
+        &entry.source_path
+    }
+}
+
+#[cfg(windows)]
+fn restore_entry_registry(entry: &gpu_preferences::GpuPreferenceBackupEntry) -> Result<(), String> {
+    let wide_name = wide_string(entry_registry_name(entry));
+    let key = open_prefs_key_create()?;
+    match gpu_preferences::restore_write(entry.previous.as_deref()) {
+        gpu_preferences::RestoreWrite::SetValue(value) => {
+            write_reg_sz_value(key.0, &wide_name, &value)?;
+        }
+        gpu_preferences::RestoreWrite::DeleteValue => {
+            delete_reg_value(key.0, &wide_name)?;
+        }
+    }
+    let current = read_reg_value(key.0, &wide_name)?;
+    let matches_previous = match (&entry.previous, current) {
+        (Some(expected), RegValueRead::String(actual)) => actual == *expected,
+        (None, RegValueRead::Absent) => true,
+        _ => false,
+    };
+    if !matches_previous {
+        return Err("恢复后注册表值与备份的原值不一致".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn preference_error_label(entry: &gpu_preferences::GpuPreferenceBackupEntry) -> String {
+    let path = entry_registry_name(entry);
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path)
+        .to_string()
 }
 
 #[cfg(windows)]
@@ -549,8 +823,254 @@ pub fn read_high_perf_gpu_paths() -> HashSet<String> {
     HashSet::new()
 }
 
+/// Read and classify the current graphics preference for `path`.
+pub fn read_game_gpu_preference(path: &str) -> Result<GpuPreferenceState, String> {
+    #[cfg(windows)]
+    {
+        let key_name = normalize_gpu_path(path);
+        if key_name.is_empty() {
+            return Err("游戏路径不能为空".to_string());
+        }
+        match read_reg_value_for_name(&key_name)? {
+            RegValueRead::Absent => Ok(GpuPreferenceState::WindowsDefault),
+            RegValueRead::String(value) => Ok(classify_gpu_preference(Some(&value))),
+            RegValueRead::UnsupportedType(_) => Ok(GpuPreferenceState::UnsupportedType),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("仅支持 Windows".to_string())
+    }
+}
+
+/// Restore the exact previous registry value (or absence) recorded for one
+/// game. The backup entry is kept when the registry cannot be restored.
+pub fn restore_game_gpu_preference(path: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let store_path = gpu_preferences::backup_path();
+        let mut store = gpu_preferences::load_store(&store_path);
+        let key_name = normalize_gpu_path(path);
+        let Some(entry) = store.entry(&key_name).cloned() else {
+            return Err("未找到该游戏的原始显卡设置备份，未修改当前设置".to_string());
+        };
+        let name = entry_registry_name(&entry).to_string();
+        let current = read_reg_value_for_name(&name)?;
+        let current_string = match &current {
+            RegValueRead::String(value) => Some(value.as_str()),
+            _ => None,
+        };
+        if gpu_preferences::decide_restore(current_string, &entry.applied)
+            != gpu_preferences::RestoreDecision::Restore
+        {
+            return Err(
+                "当前 GPU 偏好已被其他程序修改，未覆盖；如需恢复请重新设置后再撤销".to_string(),
+            );
+        }
+        restore_entry_registry(&entry)?;
+        store.remove_entry(&key_name);
+        gpu_preferences::save_store(&store_path, &store)
+            .map_err(|error| format!("已恢复原 GPU 设置，但更新备份记录失败：{error}"))?;
+        if entry.previous.is_some() {
+            Ok(format!(
+                "已恢复「{name}」的 GPU 偏好为原设置，需重新启动游戏生效"
+            ))
+        } else {
+            Ok(format!(
+                "已移除「{name}」的 GPU 偏好设置，恢复为系统默认，需重新启动游戏生效"
+            ))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("仅支持 Windows".to_string())
+    }
+}
+
+/// Paths and count covered by the most recent restorable batch write.
+pub fn last_gpu_batch_summary() -> Option<GpuBatchSummary> {
+    let store = gpu_preferences::load_store(&gpu_preferences::backup_path());
+    if store.batch_items.is_empty() {
+        return None;
+    }
+    let paths = store
+        .batch_items
+        .iter()
+        .map(|entry| {
+            if entry.source_path.trim().is_empty() {
+                entry.path.clone()
+            } else {
+                entry.source_path.clone()
+            }
+        })
+        .collect();
+    Some(GpuBatchSummary {
+        count: store.batch_items.len(),
+        paths,
+    })
+}
+
+/// Normalized paths that currently have a per-path undo record.
+pub fn gpu_preference_backup_paths() -> HashSet<String> {
+    gpu_preferences::load_store(&gpu_preferences::backup_path())
+        .entries
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect()
+}
+
+/// Restore every still-matching entry from the most recent batch write.
+pub fn undo_last_gpu_batch() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let store_path = gpu_preferences::backup_path();
+        let mut store = gpu_preferences::load_store(&store_path);
+        if store.batch_items.is_empty() {
+            return Err("没有可撤销的批量设置记录".to_string());
+        }
+        let items = store.batch_items.clone();
+        let mut restored = 0usize;
+        let mut skipped = 0usize;
+        let mut errors = Vec::new();
+        let mut remaining = Vec::new();
+        for entry in items {
+            let name = entry_registry_name(&entry).to_string();
+            let current = match read_reg_value_for_name(&name) {
+                Ok(value) => value,
+                Err(error) => {
+                    errors.push(format!("{}：{}", preference_error_label(&entry), error));
+                    remaining.push(entry);
+                    continue;
+                }
+            };
+            let current_string = match &current {
+                RegValueRead::String(value) => Some(value.as_str()),
+                _ => None,
+            };
+            if gpu_preferences::decide_restore(current_string, &entry.applied)
+                != gpu_preferences::RestoreDecision::Restore
+            {
+                skipped += 1;
+                let matches_backup = store
+                    .entry(&entry.path)
+                    .is_some_and(|stored| stored.applied == entry.applied);
+                if matches_backup {
+                    store.remove_entry(&entry.path);
+                }
+                continue;
+            }
+            match restore_entry_registry(&entry) {
+                Ok(()) => {
+                    restored += 1;
+                    let matches_backup = store
+                        .entry(&entry.path)
+                        .is_some_and(|stored| stored.applied == entry.applied);
+                    if matches_backup {
+                        store.remove_entry(&entry.path);
+                    }
+                }
+                Err(error) => {
+                    errors.push(format!("{}：{}", preference_error_label(&entry), error));
+                    remaining.push(entry);
+                }
+            }
+        }
+        if remaining.is_empty() {
+            store.clear_last_batch();
+        } else {
+            store.batch_items = remaining;
+        }
+        if let Err(error) = gpu_preferences::save_store(&store_path, &store) {
+            return Err(format!(
+                "已撤销 {restored} 个游戏，但更新备份记录失败：{error}"
+            ));
+        }
+        if restored == 0 && !errors.is_empty() {
+            return Err(format!("未能撤销批量设置：{}", errors.join("；")));
+        }
+        let mut message = if restored == 0 && skipped > 0 && errors.is_empty() {
+            "上次批量设置中的游戏均已被其他程序修改，已跳过且未覆盖".to_string()
+        } else {
+            let mut message = format!("已撤销上次批量设置：恢复 {restored} 个游戏的原始 GPU 偏好");
+            if skipped > 0 {
+                message.push_str(&format!("，跳过 {skipped} 个（已被其他程序修改）"));
+            }
+            message.push_str("，需重新启动游戏生效");
+            message
+        };
+        if !errors.is_empty() {
+            message = format!(
+                "⚠ {message}；{} 项失败：{}",
+                errors.len(),
+                errors.join("；")
+            );
+        }
+        Ok(message)
+    }
+    #[cfg(not(windows))]
+    {
+        Err("仅支持 Windows".to_string())
+    }
+}
+
+#[cfg(windows)]
+fn batch_timestamp() -> String {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+        .to_string()
+}
+
 /// Set every unconfigured game in `paths` to the high-performance GPU in one
-/// batch, reporting the applied count alongside any per-path failures.
+/// batch, recording a batch undo record and reporting per-path failures.
+#[cfg(windows)]
+pub fn force_discrete_gpu_for_games(paths: &[String]) -> Result<String, String> {
+    let configured = read_high_perf_gpu_paths();
+    let store_path = gpu_preferences::backup_path();
+    let mut store = gpu_preferences::load_store(&store_path);
+    let previous_batch = (
+        store.last_batch_id.clone(),
+        store.last_batch_time.clone(),
+        store.batch_items.clone(),
+    );
+    let timestamp = batch_timestamp();
+    let batch_id = format!("{timestamp}-{}", std::process::id());
+    let mut batch_started = false;
+    let mut applied = 0usize;
+    let mut errors = Vec::new();
+    let mut seen = HashSet::new();
+    for path in paths {
+        let key = normalize_gpu_path(path);
+        if key.is_empty() || !seen.insert(key.clone()) || configured.contains(&key) {
+            continue;
+        }
+        if !batch_started {
+            store.set_last_batch(batch_id.clone(), timestamp.clone(), Vec::new());
+            batch_started = true;
+        }
+        match apply_game_gpu_preference(path, &mut store, &store_path, true) {
+            Ok(_) => applied += 1,
+            Err(error) => {
+                let label = Path::new(path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(path.as_str());
+                errors.push(format!("{label}：{error}"));
+            }
+        }
+    }
+    if batch_started && applied == 0 {
+        store.last_batch_id = previous_batch.0;
+        store.last_batch_time = previous_batch.1;
+        store.batch_items = previous_batch.2;
+        let _ = gpu_preferences::save_store(&store_path, &store);
+    }
+    format_gpu_batch_result(applied, errors)
+}
+
+#[cfg(not(windows))]
 pub fn force_discrete_gpu_for_games(paths: &[String]) -> Result<String, String> {
     let configured = read_high_perf_gpu_paths();
     let mut applied = 0usize;
@@ -572,6 +1092,10 @@ pub fn force_discrete_gpu_for_games(paths: &[String]) -> Result<String, String> 
             }
         }
     }
+    format_gpu_batch_result(applied, errors)
+}
+
+fn format_gpu_batch_result(applied: usize, errors: Vec<String>) -> Result<String, String> {
     if applied == 0 && !errors.is_empty() {
         return Err(format!("未能设置任何游戏：{}", errors.join("；")));
     }
@@ -580,13 +1104,13 @@ pub fn force_discrete_gpu_for_games(paths: &[String]) -> Result<String, String> 
             Ok("所选游戏均已设置为高性能显卡".to_string())
         } else {
             Ok(format!(
-                "已为 {} 个游戏设置高性能显卡，重新启动游戏后生效",
+                "已为 {} 个游戏设置高性能显卡，需重新启动游戏生效",
                 applied
             ))
         }
     } else {
         Ok(format!(
-            "⚠ 已为 {} 个游戏设置高性能显卡；{} 项失败：{}",
+            "⚠ 已为 {} 个游戏设置高性能显卡，需重新启动游戏生效；{} 项失败：{}",
             applied,
             errors.len(),
             errors.join("；")
@@ -691,6 +1215,55 @@ mod tests {
         assert!(!is_high_perf_preference("GpuPreference=1;"));
         assert!(!is_high_perf_preference("GpuPreference=0;"));
         assert!(!is_high_perf_preference(""));
+    }
+
+    #[test]
+    fn gpu_preference_classification_covers_tokens_and_invalid_values() {
+        assert_eq!(
+            classify_gpu_preference(None),
+            GpuPreferenceState::WindowsDefault
+        );
+        assert_eq!(
+            classify_gpu_preference(Some("")),
+            GpuPreferenceState::WindowsDefault
+        );
+        assert_eq!(
+            classify_gpu_preference(Some("AutoHDR=1;")),
+            GpuPreferenceState::WindowsDefault
+        );
+        assert_eq!(
+            classify_gpu_preference(Some("GpuPreference=0;")),
+            GpuPreferenceState::WindowsDefault
+        );
+        assert_eq!(
+            classify_gpu_preference(Some("GpuPreference=1;")),
+            GpuPreferenceState::PowerSaving
+        );
+        assert_eq!(
+            classify_gpu_preference(Some("GpuPreference=2;")),
+            GpuPreferenceState::HighPerformance
+        );
+        assert_eq!(
+            classify_gpu_preference(Some("AutoHDR=1; GpuPreference=2; ")),
+            GpuPreferenceState::HighPerformance
+        );
+        assert_eq!(
+            classify_gpu_preference(Some("GpuPreference=3;")),
+            GpuPreferenceState::Custom
+        );
+        assert_eq!(
+            classify_gpu_preference(Some("GpuPreference=1;GpuPreference=2;")),
+            GpuPreferenceState::Custom
+        );
+        assert_eq!(
+            classify_gpu_preference(Some("unexpected")),
+            GpuPreferenceState::Custom
+        );
+        assert_eq!(
+            GpuPreferenceState::UnsupportedType.label(),
+            "暂不支持的值类型"
+        );
+        assert_eq!(GpuPreferenceState::HighPerformance.label(), "已设高性能");
     }
 
     #[test]

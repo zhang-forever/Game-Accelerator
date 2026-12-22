@@ -1,3 +1,4 @@
+use crate::core::hardware::{self, HardwareGpu};
 use crate::core::{disk_optimizer, game_mode, gpu_manager, power_manager};
 use crate::monitor::{counters, gpu_adapters};
 use parking_lot::{Condvar, Mutex};
@@ -37,6 +38,9 @@ pub struct SystemStats {
     pub gpu_available: bool,
     /// Whether a GPU adapter was identified even without live usage readings.
     pub gpu_detected: bool,
+    /// Detected hardware GPU adapters with registry driver metadata.
+    #[serde(default)]
+    pub hardware_gpus: Vec<HardwareGpu>,
     pub process_count: usize,
     pub flags_ready: bool,
     pub power_high_perf: Option<bool>,
@@ -158,6 +162,9 @@ const MAX_NVIDIA_QUERY_FAILURES: u8 = 2;
 /// Keep the last successful vendor GPU usage across this many transient
 /// counter misses before reporting the reading as unavailable.
 const MAX_GPU_USAGE_MISSES: u8 = 2;
+/// Consecutive genuine runtime failures before a PDH sampler is dropped and
+/// recreated through the normal initialization retry path.
+const MAX_SAMPLER_FAILURES: u8 = 2;
 const NVIDIA_VENDOR_ID: u32 = 0x10DE;
 const FLAGS_INTERVAL: Duration = Duration::from_secs(15);
 const FLAGS_REDUCED_INTERVAL: Duration = Duration::from_secs(60);
@@ -168,6 +175,73 @@ const INIT_RETRY_REDUCED_INTERVAL: Duration = Duration::from_secs(60);
 /// Whether a failed initialization may be attempted again at `now`.
 fn retry_due(last: Option<Instant>, now: Instant, interval: Duration) -> bool {
     last.is_none_or(|last| now.saturating_duration_since(last) >= interval)
+}
+
+/// Counts consecutive genuine sampling failures for one PDH sampler.
+struct FailureTracker {
+    consecutive: u8,
+    consecutive_limit: u8,
+}
+
+impl FailureTracker {
+    const fn new(consecutive_limit: u8) -> Self {
+        Self {
+            consecutive: 0,
+            consecutive_limit,
+        }
+    }
+
+    /// Clear the failure streak after a successful sample or priming call.
+    fn record_success(&mut self) {
+        self.consecutive = 0;
+    }
+
+    /// Record a genuine failure; returns true once the streak reaches the limit
+    /// and the sampler should be recreated. The streak restarts for the next
+    /// sampler instance.
+    fn record_failure(&mut self) -> bool {
+        self.consecutive = self.consecutive.saturating_add(1);
+        if self.consecutive >= self.consecutive_limit {
+            self.consecutive = 0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Outcome of one sampler call, with priming kept distinct from failure.
+enum SamplerOutcome<T> {
+    Value(T),
+    Primed,
+    Failed,
+    Unavailable,
+}
+
+/// Run one sampler call, counting only genuine collection/read failures and
+/// dropping the sampler slot once the failure streak reaches the limit.
+fn sample_with_tracking<S, T>(
+    slot: &mut Option<S>,
+    tracker: &mut FailureTracker,
+    sample: impl FnOnce(&mut S) -> Option<T>,
+    is_primed: impl Fn(&S) -> bool,
+) -> SamplerOutcome<T> {
+    let Some(sampler) = slot.as_mut() else {
+        return SamplerOutcome::Unavailable;
+    };
+    let was_primed = is_primed(sampler);
+    if let Some(value) = sample(sampler) {
+        tracker.record_success();
+        return SamplerOutcome::Value(value);
+    }
+    if !was_primed && is_primed(sampler) {
+        tracker.record_success();
+        return SamplerOutcome::Primed;
+    }
+    if tracker.record_failure() {
+        *slot = None;
+    }
+    SamplerOutcome::Failed
 }
 
 /// DXGI enumeration skips nvidia-smi when known hardware adapters exclude
@@ -324,6 +398,7 @@ pub fn run_monitor(stats: Arc<Mutex<Arc<SystemStats>>>, control: Arc<MonitorCont
             // on the first success.
             let mut adapters = gpu_adapters::enumerate_gpu_adapters();
             let mut primary_adapter = gpu_adapters::select_primary_adapter(&adapters).cloned();
+            let mut hardware_gpus = hardware::enumerate_hardware_gpus();
             let mut static_loaded = false;
             let mut static_fields: Option<(String, String)> = None;
             let mut nvidia_cached: Option<gpu_manager::GpuInfo> = None;
@@ -331,6 +406,8 @@ pub fn run_monitor(stats: Arc<Mutex<Arc<SystemStats>>>, control: Arc<MonitorCont
             let mut last_nvidia_query: Option<Instant> = None;
             let mut gpu_usage_sampler = counters::GpuUsageSampler::new();
             let mut gpu_memory_sampler = counters::GpuMemorySampler::new();
+            let mut usage_failures = FailureTracker::new(MAX_SAMPLER_FAILURES);
+            let mut memory_failures = FailureTracker::new(MAX_SAMPLER_FAILURES);
             let mut last_gpu_init_retry = if primary_adapter.is_none()
                 || gpu_usage_sampler.is_none()
                 || gpu_memory_sampler.is_none()
@@ -364,6 +441,7 @@ pub fn run_monitor(stats: Arc<Mutex<Arc<SystemStats>>>, control: Arc<MonitorCont
                         last_gpu_init_retry = Some(now);
                         if primary_adapter.is_none() {
                             adapters = gpu_adapters::enumerate_gpu_adapters();
+                            hardware_gpus = hardware::enumerate_hardware_gpus();
                             primary_adapter =
                                 gpu_adapters::select_primary_adapter(&adapters).cloned();
                             nvidia_failures = 0;
@@ -376,16 +454,23 @@ pub fn run_monitor(stats: Arc<Mutex<Arc<SystemStats>>>, control: Arc<MonitorCont
                             gpu_memory_sampler = counters::GpuMemorySampler::new();
                         }
                     }
-                    let vendor_usages = match gpu_usage_sampler
-                        .as_mut()
-                        .map(counters::GpuUsageSampler::sample)
-                    {
-                        Some(Some(readings)) => {
+                    let vendor_usages = match sample_with_tracking(
+                        &mut gpu_usage_sampler,
+                        &mut usage_failures,
+                        counters::GpuUsageSampler::sample,
+                        counters::GpuUsageSampler::is_primed,
+                    ) {
+                        SamplerOutcome::Value(readings) => {
                             usage_misses = 0;
                             last_vendor_usages = Some(readings.clone());
                             Some(readings)
                         }
-                        Some(None) => {
+                        // Priming after recreation is not a miss and keeps the cached reading.
+                        SamplerOutcome::Primed => last_vendor_usages.clone(),
+                        SamplerOutcome::Failed => {
+                            if gpu_usage_sampler.is_none() {
+                                last_gpu_init_retry = Some(now);
+                            }
                             usage_misses = usage_misses.saturating_add(1);
                             if usage_misses <= MAX_GPU_USAGE_MISSES {
                                 last_vendor_usages.clone()
@@ -394,18 +479,24 @@ pub fn run_monitor(stats: Arc<Mutex<Arc<SystemStats>>>, control: Arc<MonitorCont
                                 None
                             }
                         }
-                        None => None,
+                        SamplerOutcome::Unavailable => None,
                     };
-                    let vendor_memory = match gpu_memory_sampler
-                        .as_mut()
-                        .map(counters::GpuMemorySampler::sample)
-                    {
-                        Some(Some(readings)) => {
+                    let vendor_memory = match sample_with_tracking(
+                        &mut gpu_memory_sampler,
+                        &mut memory_failures,
+                        counters::GpuMemorySampler::sample,
+                        counters::GpuMemorySampler::is_primed,
+                    ) {
+                        SamplerOutcome::Value(readings) => {
                             memory_misses = 0;
                             last_vendor_memory = Some(readings.clone());
                             Some(readings)
                         }
-                        Some(None) => {
+                        SamplerOutcome::Primed => last_vendor_memory.clone(),
+                        SamplerOutcome::Failed => {
+                            if gpu_memory_sampler.is_none() {
+                                last_gpu_init_retry = Some(now);
+                            }
                             memory_misses = memory_misses.saturating_add(1);
                             if memory_misses <= MAX_GPU_USAGE_MISSES {
                                 last_vendor_memory.clone()
@@ -414,7 +505,7 @@ pub fn run_monitor(stats: Arc<Mutex<Arc<SystemStats>>>, control: Arc<MonitorCont
                                 None
                             }
                         }
-                        None => None,
+                        SamplerOutcome::Unavailable => None,
                     };
                     if should_query_nvidia(&adapters)
                         && nvidia_query_due(last_nvidia_query, nvidia_failures, now, reduced)
@@ -452,6 +543,7 @@ pub fn run_monitor(stats: Arc<Mutex<Arc<SystemStats>>>, control: Arc<MonitorCont
                         vendor_memory.as_deref(),
                         nvidia_cached.as_ref(),
                     );
+                    next.hardware_gpus = hardware_gpus.clone();
                     next
                 },
                 publish_gpu,
@@ -487,6 +579,9 @@ pub fn run_monitor(stats: Arc<Mutex<Arc<SystemStats>>>, control: Arc<MonitorCont
         let mut cpu_frequency_sampler = counters::CpuFrequencySampler::new();
         let mut cpu_power_sampler = counters::CpuPowerSampler::new();
         let mut thermal_sampler = counters::ThermalZoneSampler::new();
+        let mut frequency_failures = FailureTracker::new(MAX_SAMPLER_FAILURES);
+        let mut power_failures = FailureTracker::new(MAX_SAMPLER_FAILURES);
+        let mut thermal_failures = FailureTracker::new(MAX_SAMPLER_FAILURES);
         let mut last_power_sample: Option<Instant> = None;
         let mut last_thermal_sample: Option<Instant> = None;
         let mut last_counter_retry = if cpu_frequency_sampler.is_none()
@@ -549,8 +644,21 @@ pub fn run_monitor(stats: Arc<Mutex<Arc<SystemStats>>>, control: Arc<MonitorCont
                         thermal_sampler = counters::ThermalZoneSampler::new();
                     }
                 }
-                if let Some(sampler) = cpu_frequency_sampler.as_mut() {
-                    native.cpu_frequency_mhz = sampler.sample();
+                match sample_with_tracking(
+                    &mut cpu_frequency_sampler,
+                    &mut frequency_failures,
+                    counters::CpuFrequencySampler::sample,
+                    counters::CpuFrequencySampler::is_primed,
+                ) {
+                    SamplerOutcome::Value(value) => native.cpu_frequency_mhz = Some(value),
+                    SamplerOutcome::Primed => native.cpu_frequency_mhz = None,
+                    SamplerOutcome::Failed => {
+                        native.cpu_frequency_mhz = None;
+                        if cpu_frequency_sampler.is_none() {
+                            last_counter_retry = Some(now);
+                        }
+                    }
+                    SamplerOutcome::Unavailable => native.cpu_frequency_mhz = None,
                 }
                 let gauge_interval = if reduced {
                     NATIVE_GAUGE_REDUCED_INTERVAL
@@ -558,15 +666,53 @@ pub fn run_monitor(stats: Arc<Mutex<Arc<SystemStats>>>, control: Arc<MonitorCont
                     NATIVE_GAUGE_INTERVAL
                 };
                 if retry_due(last_power_sample, now, gauge_interval) {
-                    if let Some(sampler) = cpu_power_sampler.as_mut() {
-                        native.cpu_power_w = sampler.sample();
-                        last_power_sample = Some(now);
+                    match sample_with_tracking(
+                        &mut cpu_power_sampler,
+                        &mut power_failures,
+                        counters::CpuPowerSampler::sample,
+                        counters::CpuPowerSampler::is_primed,
+                    ) {
+                        SamplerOutcome::Value(value) => {
+                            native.cpu_power_w = Some(value);
+                            last_power_sample = Some(now);
+                        }
+                        SamplerOutcome::Primed => {
+                            native.cpu_power_w = None;
+                            last_power_sample = Some(now);
+                        }
+                        SamplerOutcome::Failed => {
+                            native.cpu_power_w = None;
+                            last_power_sample = Some(now);
+                            if cpu_power_sampler.is_none() {
+                                last_counter_retry = Some(now);
+                            }
+                        }
+                        SamplerOutcome::Unavailable => {}
                     }
                 }
                 if retry_due(last_thermal_sample, now, gauge_interval) {
-                    if let Some(sampler) = thermal_sampler.as_mut() {
-                        native.cpu_temperature_c = sampler.sample();
-                        last_thermal_sample = Some(now);
+                    match sample_with_tracking(
+                        &mut thermal_sampler,
+                        &mut thermal_failures,
+                        counters::ThermalZoneSampler::sample,
+                        counters::ThermalZoneSampler::is_primed,
+                    ) {
+                        SamplerOutcome::Value(value) => {
+                            native.cpu_temperature_c = Some(value);
+                            last_thermal_sample = Some(now);
+                        }
+                        SamplerOutcome::Primed => {
+                            native.cpu_temperature_c = None;
+                            last_thermal_sample = Some(now);
+                        }
+                        SamplerOutcome::Failed => {
+                            native.cpu_temperature_c = None;
+                            last_thermal_sample = Some(now);
+                            if thermal_sampler.is_none() {
+                                last_counter_retry = Some(now);
+                            }
+                        }
+                        SamplerOutcome::Unavailable => {}
                     }
                 }
                 native.clone()
@@ -620,6 +766,7 @@ fn publish_gpu(stats: &mut SystemStats, next: SystemStats) {
     stats.gpu_temp = next.gpu_temp;
     stats.gpu_mem_used_mb = next.gpu_mem_used_mb;
     stats.gpu_mem_total_mb = next.gpu_mem_total_mb;
+    stats.hardware_gpus = next.hardware_gpus;
     if next.gpu_available {
         push_history(&mut stats.gpu_history, next.gpu_usage);
     } else {
@@ -805,6 +952,7 @@ pub fn collect_diagnostics() -> SystemStats {
         .and_then(counters::ThermalZoneSampler::sample);
     stats.process_count = sys.processes().len();
     let adapters = gpu_adapters::enumerate_gpu_adapters();
+    stats.hardware_gpus = hardware::enumerate_hardware_gpus();
     let primary_adapter = gpu_adapters::select_primary_adapter(&adapters);
     let vendor_usages = gpu_usage_sampler
         .as_mut()

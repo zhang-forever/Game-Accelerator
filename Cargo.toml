@@ -1,7 +1,8 @@
 [package]
 name = "game-accelerator"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
+rust-version = "1.96"
 description = "Lightweight game booster for Windows"
 authors = ["mi"]
 license = "MIT"
@@ -35,6 +36,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Registry",
     "Win32_System_Services",
     "Win32_System_SystemInformation",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

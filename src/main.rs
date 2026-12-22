@@ -7,7 +7,9 @@ mod app;
 mod cli;
 mod config;
 mod core;
+mod error_log;
 mod monitor;
+mod session_ledger;
 mod smoke_test;
 mod ui;
 
@@ -18,6 +20,7 @@ fn main() {
         Ok(arguments) => arguments,
         Err(error) => {
             eprintln!("{}", error);
+            error_log::log_error("argument-parse", &error);
             std::process::exit(2);
         }
     };
@@ -28,18 +31,21 @@ fn main() {
     if let Some(directory) = arguments.config_dir {
         if let Err(error) = config::settings::set_config_directory(directory) {
             eprintln!("{}", error);
+            error_log::log_error("config-dir", &error);
             std::process::exit(2);
         }
     }
     if let Some(report) = arguments.diagnose {
         if let Err(error) = cli::write_diagnostics(&report) {
             eprintln!("{}", error);
+            error_log::log_error("diagnostics", &error);
             std::process::exit(1);
         }
         return;
     }
-    let window_size = arguments.window_size.unwrap_or([1080, 720]);
+    let window_size = arguments.window_size.unwrap_or([1280, 800]);
     let smoke_directory = arguments.smoke_test;
+    let smoke_mode = smoke_directory.is_some();
     let window_state_path = smoke_directory.as_ref().map_or_else(
         || config::AppConfig::config_path().with_file_name("window.ron"),
         |directory| directory.join("window.ron"),
@@ -71,7 +77,16 @@ fn main() {
         }),
     )
     .unwrap_or_else(|e| {
-        eprintln!("Fatal: failed to launch GUI: {}", e);
+        let message = format!("Fatal: failed to launch GUI: {}", e);
+        eprintln!("{}", message);
+        error_log::log_error(
+            if smoke_mode {
+                "smoke-test"
+            } else {
+                "gui-launch"
+            },
+            &message,
+        );
         std::process::exit(1);
     });
 }
@@ -79,34 +94,45 @@ fn main() {
 fn setup_chinese_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 
-    // Load Microsoft YaHei for Chinese support
-    let font_candidates = [
-        ("C:/Windows/Fonts/msyh.ttc", 0),   // Microsoft YaHei Regular
-        ("C:/Windows/Fonts/msyhbd.ttc", 0), // Microsoft YaHei Bold
-        ("C:/Windows/Fonts/simhei.ttf", 0), // SimHei
-    ];
+    // Bundle HarmonyOS Sans SC for consistent, modern Chinese and Latin UI
+    // typography across machines. Keep Microsoft YaHei as a system fallback
+    // for rare glyphs missing from the bundled font.
+    fonts.font_data.insert(
+        "harmonyos_sans".to_owned(),
+        egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/HarmonyOS_Sans_SC_Regular.ttf"
+        )),
+    );
 
-    let mut loaded = false;
-    for (path, _index) in &font_candidates {
+    let windows_dir = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let mut fallback_loaded = false;
+    for path in [
+        windows_dir.join("Fonts").join("msyh.ttc"),
+        std::path::PathBuf::from(r"C:\Windows\Fonts\msyh.ttc"),
+    ] {
         if let Ok(data) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("chinese".to_owned(), egui::FontData::from_owned(data));
-
-            // Add as fallback for proportional font family
-            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                family.push("chinese".to_owned());
-            }
-            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                family.push("chinese".to_owned());
-            }
-            loaded = true;
+            fonts.font_data.insert(
+                "chinese_fallback".to_owned(),
+                egui::FontData::from_owned(data),
+            );
+            fallback_loaded = true;
             break;
         }
     }
 
-    if !loaded {
-        eprintln!("Warning: No Chinese font found. Chinese characters may not render correctly.");
+    if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        family.insert(0, "harmonyos_sans".to_owned());
+        if fallback_loaded {
+            family.insert(1, "chinese_fallback".to_owned());
+        }
+    }
+    if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+        family.push("harmonyos_sans".to_owned());
+        if fallback_loaded {
+            family.push("chinese_fallback".to_owned());
+        }
     }
 
     ctx.set_fonts(fonts);

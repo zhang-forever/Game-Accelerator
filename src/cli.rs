@@ -76,6 +76,11 @@ struct DiagnosticReport {
     config: crate::config::AppConfig,
 }
 
+/// Default diagnostics report location beside the active configuration file.
+pub fn default_diagnostics_path() -> PathBuf {
+    crate::config::AppConfig::config_path().with_file_name("diagnostics.toml")
+}
+
 /// Diagnostics read system state and write only the explicitly selected report.
 pub fn write_diagnostics(path: &Path) -> Result<(), String> {
     let (config, config_error) = match crate::config::AppConfig::load() {

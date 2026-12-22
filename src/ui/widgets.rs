@@ -57,7 +57,7 @@ pub fn pill_badge(ui: &mut egui::Ui, text: &str, fg: egui::Color32, bg: egui::Co
         .rounding(egui::Rounding::same(6.0))
         .inner_margin(egui::Margin::symmetric(8.0, 4.0))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(11.0).color(fg));
+            ui.label(egui::RichText::new(text).size(11.5).color(fg));
         });
 }
 
@@ -135,9 +135,25 @@ pub fn metric_card(
                 .strong()
                 .color(p.text_primary),
         );
-        ui.label(egui::RichText::new(detail).size(11.0).color(p.text_dim));
+        // Reserve a stable two-line detail area so every metric card in the
+        // row keeps the same height regardless of optional readings.
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 36.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_min_height(36.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(detail)
+                            .size(12.0)
+                            .color(p.text_secondary),
+                    )
+                    .wrap(),
+                );
+            },
+        );
+        ui.add_space(2.0);
         if let Some(percent) = percent {
-            ui.add_space(2.0);
             let (rect, _) =
                 ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
             ui.painter()
@@ -148,6 +164,8 @@ pub fn metric_card(
                 egui::Rounding::same(2.0),
                 p.accent,
             );
+        } else {
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
         }
     });
     ui.interact(
@@ -311,9 +329,11 @@ pub fn toggle_row(ui: &mut egui::Ui, title: &str, description: &str, on: bool) -
     let p = theme::current(ui.ctx());
     let mut clicked = false;
     let text_width = (ui.available_width() - 142.0).max(120.0);
+    let has_description = !description.trim().is_empty();
+    let text_height = if has_description { 48.0 } else { 28.0 };
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
-            egui::vec2(text_width, 48.0),
+            egui::vec2(text_width, text_height),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 ui.label(
@@ -322,11 +342,13 @@ pub fn toggle_row(ui: &mut egui::Ui, title: &str, description: &str, on: bool) -
                         .strong()
                         .color(p.text_primary),
                 );
-                ui.label(
-                    egui::RichText::new(description)
-                        .size(12.0)
-                        .color(p.text_secondary),
-                );
+                if has_description {
+                    ui.label(
+                        egui::RichText::new(description)
+                            .size(12.5)
+                            .color(p.text_primary),
+                    );
+                }
             },
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -334,7 +356,7 @@ pub fn toggle_row(ui: &mut egui::Ui, title: &str, description: &str, on: bool) -
             ui.label(
                 egui::RichText::new(if on { "已开启" } else { "已关闭" })
                     .size(12.0)
-                    .color(if on { p.success } else { p.text_dim }),
+                    .color(if on { p.success } else { p.text_secondary }),
             );
         });
     });
@@ -358,14 +380,16 @@ pub fn setting_row(
             .strong()
             .color(p.text_primary),
     );
-    ui.label(
-        egui::RichText::new(description)
-            .size(12.0)
-            .color(p.text_secondary),
-    );
+    if !description.trim().is_empty() {
+        ui.label(
+            egui::RichText::new(description)
+                .size(12.5)
+                .color(p.text_primary),
+        );
+    }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        status_badge(ui, "系统默认 / 状态未知", p.text_dim);
+        status_badge(ui, "系统默认 / 状态未知", p.text_secondary);
         if ui.add(theme::secondary_button(ui, "开启")).clicked() {
             choice = Some(true);
         }

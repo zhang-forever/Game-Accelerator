@@ -7,7 +7,6 @@ pub enum Icon {
     Gpu,
     Sliders,
     Settings,
-    Shield,
     Cpu,
     Ram,
     AppLogo,
@@ -72,18 +71,6 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
                     (10.0 + angle.sin() * 8.5, 10.0 + angle.cos() * 8.5),
                 ]);
             }
-        }
-        Icon::Shield => {
-            line(&[
-                (10.0, 2.0),
-                (17.0, 5.0),
-                (16.0, 12.0),
-                (10.0, 18.0),
-                (4.0, 12.0),
-                (3.0, 5.0),
-                (10.0, 2.0),
-            ]);
-            line(&[(7.0, 10.0), (9.0, 12.0), (13.0, 8.0)]);
         }
         Icon::Cpu => {
             painter.rect_stroke(

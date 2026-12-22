@@ -5,6 +5,7 @@ use crate::core::game_scanner::DetectedGame;
 use crate::core::startup_manager::StartupItem;
 use crate::core::{BoostResult, BoostSession};
 use crate::monitor::{MonitorControl, SystemStats};
+use crate::session_ledger;
 use crate::ui::theme::{self, UiTheme};
 use crate::ui::{dashboard, gpu_page, process_page, settings_page, system_opt_page};
 use parking_lot::Mutex;
@@ -46,11 +47,11 @@ impl Page {
 
     pub fn description(self) -> &'static str {
         match self {
-            Page::Dashboard => "为下一场对局做好准备，随时查看电脑的资源状态。",
-            Page::Process => "查看正在运行的程序和资源占用，按需管理后台任务。",
-            Page::Gpu => "查看显卡实时读数，为游戏选择 Windows 高性能显卡。",
-            Page::SystemOpt => "直接修改会持续生效，请按需调整游戏模式与系统服务。",
-            Page::Settings => "选择常玩的游戏，配置一键加速的行为。",
+            Page::Dashboard => "查看电脑状态，一键启动或停止游戏加速。",
+            Page::Process => "查看正在运行的程序，关闭不需要的后台任务。",
+            Page::Gpu => "查看显卡实时状态，为游戏选择高性能显卡。",
+            Page::SystemOpt => "按需调整游戏模式与系统优化，修改后会持续生效。",
+            Page::Settings => "选择常玩的游戏，设置一键加速的内容。",
         }
     }
 }
@@ -93,6 +94,12 @@ pub struct GameAcceleratorApp {
     pub boost_session: Option<BoostSession>,
     pub boost_session_running: bool,
     pub boost_started_at: Option<Instant>,
+    pub session_history: Vec<session_ledger::SessionRecord>,
+    pub startup_marker: Option<session_ledger::ActiveMarker>,
+    pub diagnostics_status: Option<String>,
+    active_marker: Option<session_ledger::ActiveMarker>,
+    ledger_path: std::path::PathBuf,
+    marker_path: std::path::PathBuf,
     pub blacklist_input: String,
     pub settings_blacklist_expanded: bool,
     pub detected_games: Vec<DetectedGame>,
@@ -124,6 +131,7 @@ enum BoostUpdate {
 pub enum ActionTarget {
     System,
     Gpu,
+    Diagnostics,
 }
 
 #[derive(Clone, Copy)]
@@ -207,6 +215,11 @@ impl GameAcceleratorApp {
             crate::monitor::run_monitor(stats_clone, control_clone);
         });
 
+        let ledger_path = session_ledger::ledger_path();
+        let marker_path = session_ledger::marker_path();
+        let session_history = session_ledger::load_records(&ledger_path);
+        let startup_marker = session_ledger::load_marker(&marker_path);
+
         let mut app = Self {
             current_page: Page::Dashboard,
             stats,
@@ -245,6 +258,12 @@ impl GameAcceleratorApp {
             boost_session: None,
             boost_session_running: false,
             boost_started_at: None,
+            session_history,
+            startup_marker,
+            diagnostics_status: None,
+            active_marker: None,
+            ledger_path,
+            marker_path,
             blacklist_input: String::new(),
             settings_blacklist_expanded: false,
             detected_games: Vec::new(),
@@ -325,8 +344,14 @@ impl GameAcceleratorApp {
         self.priority_watcher.reset_for_session();
         self.sync_priority_watch_busy();
 
-        let config = self.config.clone();
-        let game = self.config.selected_game.clone();
+        let marker = self.current_session_marker(session_ledger::local_timestamp());
+        if let Err(error) = session_ledger::write_marker(&self.marker_path, &marker) {
+            crate::error_log::log_error("session-ledger", &error);
+        }
+        self.active_marker = Some(marker);
+
+        let config = self.config.effective_boost_config();
+        let game = config.selected_game.clone();
         let channel = self.boost_channel.clone();
 
         std::thread::spawn(move || {
@@ -354,14 +379,31 @@ impl GameAcceleratorApp {
                 }
                 self.boost_result = Some(result);
                 let priority_applied = session.has_priority_changes();
-                self.boost_session = active.then_some(session);
                 if priority_applied {
+                    let selected_game = self.config.selected_game.clone();
                     // Boost already raised the running game; skip the watcher's
-                    // redundant first scan until that process instance exits.
+                    // redundant first scan until those process instances exit.
                     self.priority_watcher.mark_started_from_boost(
-                        self.config.selected_game.as_deref(),
+                        selected_game.as_deref(),
+                        session.priority_changes(),
                         Instant::now(),
                     );
+                }
+                self.boost_session = active.then_some(session);
+                if active {
+                    if self.active_marker.is_none() {
+                        self.active_marker =
+                            Some(self.current_session_marker(session_ledger::local_timestamp()));
+                    }
+                    if let Some(marker) = self.active_marker.as_mut() {
+                        marker.applied = applied_changes(self.boost_result.as_ref());
+                    }
+                    self.persist_active_marker();
+                } else {
+                    self.active_marker = None;
+                    session_ledger::clear_marker(&self.marker_path);
+                }
+                if priority_applied {
                     self.sync_priority_watch_busy();
                 }
                 self.sysopt_status = None;
@@ -377,6 +419,7 @@ impl GameAcceleratorApp {
                 };
                 self.is_restoring = false;
                 if errors.is_empty() {
+                    self.finish_session_ledger(session_ledger::RESULT_CLEAN, Vec::new(), false);
                     self.boost_session_running = false;
                     self.boost_started_at = None;
                     self.boost_result = None;
@@ -384,6 +427,11 @@ impl GameAcceleratorApp {
                     self.sync_priority_watch_busy();
                     self.sysopt_status = Some("✓ 加速会话已结束，原设置已恢复".to_string());
                 } else {
+                    self.finish_session_ledger(
+                        session_ledger::RESULT_RESTORE_ERRORS,
+                        errors.clone(),
+                        true,
+                    );
                     self.close_after_work = false;
                     self.sysopt_status =
                         Some(format!("⚠ 恢复未完成，请重试：{}", errors.join("；")));
@@ -432,7 +480,7 @@ impl GameAcceleratorApp {
             )
         });
         let request = priority_watch::WatchContext {
-            enabled: self.config.set_high_priority,
+            enabled: self.config.effective_high_priority(),
             session_active: self.session_active(),
             blocked: self.is_boosting
                 || self.is_restoring
@@ -454,6 +502,12 @@ impl GameAcceleratorApp {
         self.sync_priority_watch_busy();
         if let Some(event) = event {
             priority_watch::apply_event(event, &mut self.boost_session, &mut self.boost_result);
+            if self.active_marker.is_some() {
+                if let Some(marker) = self.active_marker.as_mut() {
+                    marker.applied = applied_changes(self.boost_result.as_ref());
+                }
+                self.persist_active_marker();
+            }
         }
     }
 
@@ -468,6 +522,7 @@ impl GameAcceleratorApp {
             return;
         }
         if !self.has_restorable_changes() {
+            self.finish_session_ledger(session_ledger::RESULT_CLEAN, Vec::new(), false);
             self.boost_session_running = false;
             self.boost_started_at = None;
             self.boost_session = None;
@@ -486,6 +541,74 @@ impl GameAcceleratorApp {
             let errors = session.restore();
             *channel.lock() = Some(BoostUpdate::Restored(session, errors));
         });
+    }
+
+    fn current_session_marker(&self, started: String) -> session_ledger::ActiveMarker {
+        let effective = self.config.effective_boost_config();
+        session_ledger::ActiveMarker {
+            started,
+            game: self.config.selected_game.clone(),
+            options: session_ledger::SessionOptions::from_config(&effective),
+            applied: planned_changes(&effective),
+            errors: Vec::new(),
+        }
+    }
+
+    fn persist_active_marker(&mut self) {
+        let Some(marker) = self.active_marker.as_ref() else {
+            return;
+        };
+        if let Err(error) = session_ledger::write_marker(&self.marker_path, marker) {
+            crate::error_log::log_error("session-ledger", &error);
+        }
+    }
+
+    fn finish_session_ledger(&mut self, result: &str, errors: Vec<String>, keep_marker: bool) {
+        let existing = self.active_marker.take();
+        let mut marker = existing
+            .unwrap_or_else(|| self.current_session_marker(session_ledger::local_timestamp()));
+        let record = session_ledger::SessionRecord {
+            started: marker.started.clone(),
+            finished: session_ledger::local_timestamp(),
+            game: marker.game.clone(),
+            options: marker.options.clone(),
+            applied: marker.applied.clone(),
+            result: result.to_string(),
+            errors: errors.clone(),
+            duration_seconds: self
+                .boost_started_at
+                .map_or(0, |started| started.elapsed().as_secs()),
+        };
+        match session_ledger::append_record(&self.ledger_path, record.clone()) {
+            Ok(records) => self.session_history = records,
+            Err(error) => {
+                crate::error_log::log_error("session-ledger", &error);
+                self.session_history.push(record);
+                if self.session_history.len() > session_ledger::MAX_RECORDS {
+                    let excess = self.session_history.len() - session_ledger::MAX_RECORDS;
+                    self.session_history.drain(..excess);
+                }
+            }
+        }
+        if keep_marker {
+            marker.errors = errors;
+            if let Err(error) = session_ledger::write_marker(&self.marker_path, &marker) {
+                crate::error_log::log_error("session-ledger", &error);
+            }
+            self.active_marker = Some(marker);
+        } else {
+            session_ledger::clear_marker(&self.marker_path);
+            self.active_marker = None;
+        }
+    }
+
+    /// Acknowledge the previous-session warning and clear its marker when no
+    /// new session currently owns the marker file.
+    pub fn dismiss_startup_marker(&mut self) {
+        self.startup_marker = None;
+        if self.active_marker.is_none() {
+            session_ledger::clear_marker(&self.marker_path);
+        }
     }
 
     pub fn start_action(
@@ -564,6 +687,7 @@ impl GameAcceleratorApp {
                         self.refresh_detected_games();
                     }
                 }
+                ActionTarget::Diagnostics => self.diagnostics_status = status,
             }
             self.action_busy = false;
             self.monitor_control.request_refresh();
@@ -757,8 +881,8 @@ impl GameAcceleratorApp {
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(self.current_page.description())
-                            .size(12.0)
-                            .color(p.text_secondary),
+                            .size(12.5)
+                            .color(p.text_primary),
                     )
                     .truncate(),
                 );
@@ -775,9 +899,10 @@ impl GameAcceleratorApp {
                 } else if ui
                     .add_enabled(
                         can_restart,
-                        theme::secondary_button(ui, "普通权限 · 提权重启").min_size(egui::vec2(142.0, 30.0)),
+                        theme::secondary_button(ui, "普通权限 · 提权重启")
+                            .min_size(egui::vec2(142.0, 30.0)),
                     )
-                    .on_hover_text("监控和游戏模式可使用普通权限；修改系统服务、GPU 调度或遇到权限不足时再提权。重启会弹出 UAC 确认。")
+                    .on_hover_text("大部分功能无需管理员权限；修改系统设置或权限不足时再提权重启。")
                     .clicked()
                 {
                     match crate::core::elevation::try_elevate_if_needed() {
@@ -810,13 +935,13 @@ impl GameAcceleratorApp {
                                 egui::Color32::TRANSPARENT
                             };
                             let button = egui::Button::new(
-                                egui::RichText::new(choice.label()).size(11.5).color(
-                                    if selected {
+                                egui::RichText::new(choice.label())
+                                    .size(12.0)
+                                    .color(if selected {
                                         p.text_primary
                                     } else {
                                         p.text_secondary
-                                    },
-                                ),
+                                    }),
                             )
                             .fill(fill)
                             .stroke(if selected {
@@ -839,6 +964,91 @@ impl GameAcceleratorApp {
         ui.separator();
         ui.add_space(8.0);
     }
+}
+
+/// Requested system changes derived from the active configuration.
+fn planned_changes(config: &AppConfig) -> Vec<String> {
+    let mut changes = Vec::new();
+    if config.enable_high_perf_power {
+        changes.push("切换高性能电源计划".to_string());
+    }
+    if config.enable_game_mode {
+        changes.push("开启 Windows 游戏模式".to_string());
+    }
+    if config.set_high_priority {
+        changes.push("提升目标游戏进程优先级".to_string());
+    }
+    if config.kill_background_processes {
+        changes.push("关闭黑名单后台进程".to_string());
+    }
+    if config.clean_memory {
+        changes.push("清理内存工作集".to_string());
+    }
+    changes
+}
+
+/// Actual changes reported by the latest boost result.
+fn applied_changes(result: Option<&BoostResult>) -> Vec<String> {
+    let Some(result) = result else {
+        return Vec::new();
+    };
+    let mut changes = Vec::new();
+    if result.power_plan_changed {
+        changes.push("已切换高性能电源计划".to_string());
+    }
+    if result.game_mode_enabled {
+        changes.push("已开启 Windows 游戏模式".to_string());
+    }
+    if result.priority_boosted {
+        changes.push("已提升游戏进程优先级".to_string());
+    }
+    if result.processes_killed > 0 {
+        changes.push(format!("已关闭 {} 个后台进程", result.processes_killed));
+    }
+    if result.memory_freed_mb > 0 {
+        changes.push(format!("已释放 {} MB 内存", result.memory_freed_mb));
+    }
+    changes
+}
+
+fn startup_marker_banner(ui: &mut egui::Ui, marker: &session_ledger::ActiveMarker) -> bool {
+    let p = theme::current(ui.ctx());
+    let started = if marker.started.trim().is_empty() {
+        "未知时间"
+    } else {
+        marker.started.as_str()
+    };
+    let game = marker
+        .game
+        .as_deref()
+        .filter(|game| !game.trim().is_empty())
+        .map(game_display_name)
+        .unwrap_or("未选择目标游戏");
+    let mut message = format!(
+        "上次加速会话（{} · {}）未完成恢复，电源计划、Windows 游戏模式或目标游戏优先级可能仍保持加速状态。",
+        game, started
+    );
+    if !marker.errors.is_empty() {
+        message.push_str(&format!("记录的恢复错误：{}", marker.errors.join("；")));
+    }
+    let mut dismissed = false;
+    ui.add_space(10.0);
+    egui::Frame::none()
+        .fill(p.warning_bg)
+        .rounding(egui::Rounding::same(8.0))
+        .stroke(egui::Stroke::new(1.0_f32, theme::with_alpha(p.warning, 55)))
+        .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(message).size(12.5).color(p.warning));
+                if ui.add(theme::secondary_button(ui, "知道了")).clicked() {
+                    dismissed = true;
+                }
+            });
+        });
+    ui.add_space(4.0);
+    dismissed
 }
 
 /// Local wall-clock timestamp for the "last action" label.
@@ -904,13 +1114,13 @@ impl eframe::App for GameAcceleratorApp {
 
         // Pick up the result of any in-flight background boost.
         self.poll_boost();
-        self.poll_priority_watch();
         self.poll_action();
         self.poll_location();
         self.poll_processes();
         self.poll_game_scan();
         self.poll_startup_items();
         self.watch_game_priority();
+        self.poll_priority_watch();
         if self.smoke_test.is_some() {
             let stats = self.stats.lock().clone();
             if let Some(test) = &mut self.smoke_test {
@@ -1000,8 +1210,8 @@ impl eframe::App for GameAcceleratorApp {
                         );
                         ui.label(
                             egui::RichText::new("GAME ACCELERATOR")
-                                .size(9.5)
-                                .color(p.text_dim),
+                                .size(10.5)
+                                .color(p.text_secondary),
                         );
                     });
                 });
@@ -1021,8 +1231,8 @@ impl eframe::App for GameAcceleratorApp {
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.label(
                         egui::RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION")))
-                            .size(11.0)
-                            .color(p.text_dim),
+                            .size(11.5)
+                            .color(p.text_secondary),
                     );
                     ui.add_space(10.0);
                     let card_width = ui.available_width();
@@ -1054,7 +1264,7 @@ impl eframe::App for GameAcceleratorApp {
                                                 } else {
                                                     "资源监控运行中".to_string()
                                                 })
-                                                .size(11.0)
+                                                .size(11.5)
                                                 .color(p.text_secondary),
                                             )
                                             .truncate(),
@@ -1080,8 +1290,8 @@ impl eframe::App for GameAcceleratorApp {
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(detail)
-                                                .size(10.5)
-                                                .color(p.text_dim),
+                                                .size(11.5)
+                                                .color(p.text_secondary),
                                         )
                                         .truncate(),
                                     );
@@ -1102,6 +1312,13 @@ impl eframe::App for GameAcceleratorApp {
                     ui.disable();
                 }
                 self.top_bar(ui);
+                let dismiss_marker = match &self.startup_marker {
+                    Some(marker) => startup_marker_banner(ui, marker),
+                    None => false,
+                };
+                if dismiss_marker {
+                    self.dismiss_startup_marker();
+                }
                 if let Some(status) = &self.sysopt_status {
                     if self.current_page != Page::SystemOpt {
                         let color = if status.starts_with('✓') {
@@ -1137,10 +1354,18 @@ impl eframe::App for GameAcceleratorApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.monitor_control.stop();
+        let mut restore_errors = Vec::new();
         if let Some(session) = &mut self.boost_session {
             for error in session.restore() {
                 eprintln!("Restore: {}", error);
+                crate::error_log::log_error("on_exit", &error);
+                restore_errors.push(error);
             }
+        }
+        if !restore_errors.is_empty() {
+            self.finish_session_ledger(session_ledger::RESULT_ABNORMAL, restore_errors, true);
+        } else if self.active_marker.is_some() {
+            self.finish_session_ledger(session_ledger::RESULT_CLEAN, Vec::new(), false);
         }
     }
 
@@ -1211,9 +1436,31 @@ fn navigation_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn test_data_paths() -> (std::path::PathBuf, std::path::PathBuf) {
+        let directory = std::env::temp_dir().join(format!(
+            "game-accelerator-app-ledger-{}-{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        (
+            directory.join("session-ledger.toml"),
+            directory.join("active-session.toml"),
+        )
+    }
+
+    fn cleanup_ledger_dir(app: &GameAcceleratorApp) {
+        if let Some(parent) = app.ledger_path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
 
     /// No monitor thread, config I/O, elevation check, or system writes.
     fn idle_app() -> GameAcceleratorApp {
+        let (ledger_path, marker_path) = test_data_paths();
         GameAcceleratorApp {
             current_page: Page::Dashboard,
             stats: Arc::new(Mutex::new(Arc::new(SystemStats::default()))),
@@ -1253,6 +1500,12 @@ mod tests {
             boost_session: None,
             boost_session_running: false,
             boost_started_at: None,
+            session_history: Vec::new(),
+            startup_marker: None,
+            diagnostics_status: None,
+            active_marker: None,
+            ledger_path,
+            marker_path,
             blacklist_input: String::new(),
             settings_blacklist_expanded: false,
             detected_games: Vec::new(),
@@ -1407,6 +1660,32 @@ mod tests {
             "a duplicate click must not rerun process closures"
         );
         assert!(app.boost_channel.lock().is_none());
+    }
+
+    #[test]
+    fn boost_start_tracks_actual_priority_change_identities() {
+        let mut app = idle_app();
+        app.config.selected_game = Some("cs2.exe".to_string());
+        let creation_time = 133_000_000_000_000_000;
+        let change = crate::core::game_priority::PriorityChange {
+            pid: 4242,
+            exe_name: "cs2.exe".to_string(),
+            original_class: 0x20,
+            applied_class: crate::core::game_priority::GAME_PRIORITY_CLASS,
+            creation_time,
+        };
+        let mut session = BoostSession::default();
+        session.add_priority_changes(vec![change]);
+        *app.boost_channel.lock() = Some(BoostUpdate::Started(BoostResult::default(), session));
+        app.poll_boost();
+        assert!(app.session_active());
+        assert_eq!(
+            app.priority_watcher.tracked_identities(),
+            &[priority_watch::ProcessIdentity {
+                pid: 4242,
+                start_time: crate::core::process_manager::filetime_to_unix_seconds(creation_time),
+            }]
+        );
     }
 
     #[test]
@@ -1629,6 +1908,150 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("加速会话已结束"));
+        cleanup_ledger_dir(&app);
+    }
+
+    #[test]
+    fn boost_start_result_writes_active_marker_with_applied_changes() {
+        let mut app = idle_app();
+        app.config.selected_game = Some("cs2.exe".to_string());
+        app.config.enable_high_perf_power = true;
+        app.config.enable_game_mode = true;
+        app.active_marker = Some(session_ledger::ActiveMarker {
+            started: "2026-01-01 10:00:00".to_string(),
+            game: Some("cs2.exe".to_string()),
+            options: session_ledger::SessionOptions::from_config(&app.config),
+            applied: Vec::new(),
+            errors: Vec::new(),
+        });
+        *app.boost_channel.lock() = Some(BoostUpdate::Started(
+            BoostResult {
+                power_plan_changed: true,
+                ..Default::default()
+            },
+            BoostSession::default(),
+        ));
+        app.poll_boost();
+        let marker = session_ledger::load_marker(&app.marker_path).expect("active marker");
+        assert_eq!(marker.started, "2026-01-01 10:00:00");
+        assert_eq!(marker.game.as_deref(), Some("cs2.exe"));
+        assert_eq!(marker.options.summary(), "高性能电源、游戏模式");
+        assert_eq!(marker.applied, ["已切换高性能电源计划"]);
+        cleanup_ledger_dir(&app);
+    }
+
+    #[test]
+    fn session_marker_records_effective_profile_options() {
+        let mut app = idle_app();
+        app.config.selected_game = Some("cs2.exe".to_string());
+        app.config.enable_high_perf_power = true;
+        app.config.enable_game_mode = true;
+        app.config.set_high_priority = false;
+        app.config.set_profile_override(
+            "cs2.exe",
+            crate::config::settings::ProfileField::HighPriority,
+            Some(true),
+        );
+        app.config.set_profile_override(
+            "cs2.exe",
+            crate::config::settings::ProfileField::HighPerfPower,
+            Some(false),
+        );
+
+        let marker = app.current_session_marker("2026-01-01 10:00:00".to_string());
+        assert_eq!(marker.options.summary(), "游戏模式、游戏优先级");
+        assert!(marker
+            .applied
+            .iter()
+            .any(|change| change.contains("优先级")));
+        assert!(!marker
+            .applied
+            .iter()
+            .any(|change| change.contains("高性能电源计划")));
+    }
+
+    #[test]
+    fn restore_failure_records_ledger_and_keeps_abnormal_marker() {
+        let mut app = idle_app();
+        app.config.selected_game = Some("cs2.exe".to_string());
+        app.active_marker = Some(session_ledger::ActiveMarker {
+            started: "2026-01-01 10:00:00".to_string(),
+            game: Some("cs2.exe".to_string()),
+            options: session_ledger::SessionOptions::from_config(&app.config),
+            applied: vec!["已切换高性能电源计划".to_string()],
+            errors: Vec::new(),
+        });
+        app.is_restoring = true;
+        *app.boost_channel.lock() = Some(BoostUpdate::Restored(
+            BoostSession::default(),
+            vec!["test: access denied".to_string()],
+        ));
+        app.poll_boost();
+
+        let marker = session_ledger::load_marker(&app.marker_path).expect("marker kept");
+        assert_eq!(marker.game.as_deref(), Some("cs2.exe"));
+        assert_eq!(marker.errors, ["test: access denied"]);
+        let records = session_ledger::load_records(&app.ledger_path);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].result, session_ledger::RESULT_RESTORE_ERRORS);
+        assert_eq!(records[0].errors, ["test: access denied"]);
+        assert_eq!(app.session_history.len(), 1);
+        cleanup_ledger_dir(&app);
+    }
+
+    #[test]
+    fn clean_restore_records_session_and_clears_marker() {
+        let mut app = idle_app();
+        app.config.selected_game = Some("cs2.exe".to_string());
+        app.active_marker = Some(session_ledger::ActiveMarker {
+            started: "2026-01-01 10:00:00".to_string(),
+            game: Some("cs2.exe".to_string()),
+            options: session_ledger::SessionOptions::from_config(&app.config),
+            applied: vec!["已切换高性能电源计划".to_string()],
+            errors: Vec::new(),
+        });
+        session_ledger::write_marker(&app.marker_path, app.active_marker.as_ref().unwrap())
+            .unwrap();
+        app.boost_started_at = Some(Instant::now());
+        app.is_restoring = true;
+        *app.boost_channel.lock() =
+            Some(BoostUpdate::Restored(BoostSession::default(), Vec::new()));
+        app.poll_boost();
+
+        assert!(session_ledger::load_marker(&app.marker_path).is_none());
+        let records = session_ledger::load_records(&app.ledger_path);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].started, "2026-01-01 10:00:00");
+        assert_eq!(records[0].result, session_ledger::RESULT_CLEAN);
+        assert_eq!(records[0].game.as_deref(), Some("cs2.exe"));
+        assert!(!records[0].finished.is_empty());
+        assert!(app.active_marker.is_none());
+        cleanup_ledger_dir(&app);
+    }
+
+    #[test]
+    fn startup_marker_warning_is_acknowledged_without_touching_active_marker() {
+        let mut app = idle_app();
+        let marker = session_ledger::ActiveMarker {
+            started: "2026-01-01 10:00:00".to_string(),
+            game: Some("cs2.exe".to_string()),
+            errors: vec!["restore denied".to_string()],
+            ..Default::default()
+        };
+        session_ledger::write_marker(&app.marker_path, &marker).unwrap();
+        app.startup_marker = session_ledger::load_marker(&app.marker_path);
+        assert!(app.startup_marker.is_some());
+        assert!(!app.session_active());
+
+        app.active_marker = Some(session_ledger::ActiveMarker::default());
+        app.dismiss_startup_marker();
+        assert!(app.startup_marker.is_none());
+        assert!(session_ledger::load_marker(&app.marker_path).is_some());
+
+        app.active_marker = None;
+        app.dismiss_startup_marker();
+        assert!(session_ledger::load_marker(&app.marker_path).is_none());
+        cleanup_ledger_dir(&app);
     }
 }
 

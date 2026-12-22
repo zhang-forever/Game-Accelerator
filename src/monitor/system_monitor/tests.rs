@@ -33,6 +33,141 @@ fn retry_due_enforces_interval() {
 }
 
 #[test]
+fn failure_tracker_triggers_after_consecutive_limit() {
+    let mut tracker = FailureTracker::new(3);
+    assert!(!tracker.record_failure());
+    assert!(!tracker.record_failure());
+    tracker.record_success();
+    assert!(!tracker.record_failure());
+    assert!(!tracker.record_failure());
+    assert!(tracker.record_failure());
+    // The streak restarts for a recreated sampler.
+    assert!(!tracker.record_failure());
+    assert!(!tracker.record_failure());
+    assert!(tracker.record_failure());
+
+    let mut single = FailureTracker::new(1);
+    assert!(single.record_failure());
+}
+
+struct MockSampler {
+    primes: bool,
+    primed: bool,
+    reading: Option<u8>,
+    collect_fails: bool,
+}
+
+impl MockSampler {
+    fn sample(&mut self) -> Option<u8> {
+        if self.collect_fails {
+            return None;
+        }
+        if self.primes && !self.primed {
+            self.primed = true;
+            return None;
+        }
+        self.reading
+    }
+
+    fn is_primed(&self) -> bool {
+        !self.primes || self.primed
+    }
+}
+
+#[test]
+fn sample_with_tracking_distinguishes_priming_from_failure() {
+    let mut slot = Some(MockSampler {
+        primes: true,
+        primed: false,
+        reading: Some(7),
+        collect_fails: false,
+    });
+    let mut tracker = FailureTracker::new(MAX_SAMPLER_FAILURES);
+
+    assert!(matches!(
+        sample_with_tracking(
+            &mut slot,
+            &mut tracker,
+            MockSampler::sample,
+            MockSampler::is_primed,
+        ),
+        SamplerOutcome::Primed
+    ));
+    assert!(slot.is_some());
+    assert!(matches!(
+        sample_with_tracking(
+            &mut slot,
+            &mut tracker,
+            MockSampler::sample,
+            MockSampler::is_primed,
+        ),
+        SamplerOutcome::Value(7)
+    ));
+
+    // A failed collect before priming stays unprimed and counts as a failure.
+    let mut slot = Some(MockSampler {
+        primes: true,
+        primed: false,
+        reading: Some(7),
+        collect_fails: true,
+    });
+    let mut tracker = FailureTracker::new(1);
+    assert!(matches!(
+        sample_with_tracking(
+            &mut slot,
+            &mut tracker,
+            MockSampler::sample,
+            MockSampler::is_primed,
+        ),
+        SamplerOutcome::Failed
+    ));
+    assert!(slot.is_none());
+}
+
+#[test]
+fn sample_with_tracking_drops_sampler_after_limit_and_reports_unavailable() {
+    let mut slot = Some(MockSampler {
+        primes: false,
+        primed: false,
+        reading: None,
+        collect_fails: false,
+    });
+    let mut tracker = FailureTracker::new(MAX_SAMPLER_FAILURES);
+
+    for _ in 1..MAX_SAMPLER_FAILURES {
+        assert!(matches!(
+            sample_with_tracking(
+                &mut slot,
+                &mut tracker,
+                MockSampler::sample,
+                MockSampler::is_primed,
+            ),
+            SamplerOutcome::Failed
+        ));
+        assert!(slot.is_some());
+    }
+    assert!(matches!(
+        sample_with_tracking(
+            &mut slot,
+            &mut tracker,
+            MockSampler::sample,
+            MockSampler::is_primed,
+        ),
+        SamplerOutcome::Failed
+    ));
+    assert!(slot.is_none());
+    assert!(matches!(
+        sample_with_tracking(
+            &mut slot,
+            &mut tracker,
+            MockSampler::sample,
+            MockSampler::is_primed,
+        ),
+        SamplerOutcome::Unavailable
+    ));
+}
+
+#[test]
 fn gpu_detection_distinguishes_adapter_from_live_usage() {
     let adapter = gpu_adapters::GpuAdapterInfo {
         luid_key: "00000000-00000002".to_string(),
@@ -85,6 +220,40 @@ fn publish_gpu_copies_detected_flag_without_usage() {
 
     publish_gpu(&mut stats, SystemStats::default());
     assert!(!stats.gpu_detected);
+}
+
+#[test]
+fn publish_gpu_copies_hardware_gpu_list() {
+    let gpus = vec![
+        crate::core::hardware::HardwareGpu {
+            name: "Intel UHD Graphics".to_string(),
+            vendor_id: 0x8086,
+            dedicated_vram_mb: 128,
+            driver_version: "27.20.100.9316".to_string(),
+            driver_date: "5-6-2021".to_string(),
+            is_primary: false,
+        },
+        crate::core::hardware::HardwareGpu {
+            name: "NVIDIA GeForce RTX 3060".to_string(),
+            vendor_id: 0x10DE,
+            dedicated_vram_mb: 8192,
+            driver_version: "31.0.15.3699".to_string(),
+            driver_date: "10-12-2023".to_string(),
+            is_primary: true,
+        },
+    ];
+    let mut stats = SystemStats::default();
+    publish_gpu(
+        &mut stats,
+        SystemStats {
+            gpu_detected: true,
+            hardware_gpus: gpus.clone(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(stats.hardware_gpus, gpus);
+    publish_gpu(&mut stats, SystemStats::default());
+    assert!(stats.hardware_gpus.is_empty());
 }
 
 #[test]

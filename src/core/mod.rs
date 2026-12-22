@@ -1,10 +1,13 @@
 pub mod command;
 pub mod disk_optimizer;
 pub mod elevation;
+pub mod file_dialog;
 pub mod game_mode;
 pub mod game_priority;
 pub mod game_scanner;
 pub mod gpu_manager;
+pub mod gpu_preferences;
+pub mod hardware;
 pub mod power_manager;
 pub mod process_category;
 pub mod process_location;
@@ -130,6 +133,12 @@ impl BoostSession {
 
     pub fn has_priority_changes(&self) -> bool {
         !self.priorities.is_empty()
+    }
+
+    /// Priority changes applied during this session, used by the watcher to
+    /// track the boosted process instances.
+    pub fn priority_changes(&self) -> &[PriorityChange] {
+        &self.priorities
     }
 
     pub fn add_priority_changes(&mut self, changes: Vec<PriorityChange>) {
@@ -605,6 +614,21 @@ mod tests {
             assert!(result.messages[0].contains("内存"));
         }
         assert!(backend.boosted_games.is_empty());
+    }
+
+    #[test]
+    fn priority_changes_accessor_exposes_session_records() {
+        let mut session = BoostSession::default();
+        assert!(session.priority_changes().is_empty());
+        let change = PriorityChange {
+            pid: 4242,
+            exe_name: "cs2.exe".to_string(),
+            original_class: 0x20,
+            applied_class: game_priority::GAME_PRIORITY_CLASS,
+            creation_time: 133_000_000_000_000_000,
+        };
+        session.add_priority_changes(vec![change.clone()]);
+        assert_eq!(session.priority_changes(), &[change]);
     }
 
     #[test]

@@ -1,12 +1,18 @@
+use super::process_page::add_names_to_list;
 use super::{theme, widgets};
 use crate::app::{GameAcceleratorApp, Page};
-use crate::core::game_scanner::{KnownGamePreset, KNOWN_GAMES};
+use crate::config::settings::ProfileField;
+use crate::core::game_scanner::{DetectedGame, KnownGamePreset, KNOWN_GAMES};
 use crate::core::process_manager::{
     is_protected_process, matches_process_name, normalize_exe_name,
 };
+use std::collections::HashSet;
+
+const DETECTED_LIST_SCROLL_HEIGHT: f32 = 260.0;
 
 pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     let p = theme::current(ui.ctx());
+    let snapshot = app.stats.lock().clone();
     if app.config_load_failed {
         widgets::notice(
             ui,
@@ -40,10 +46,7 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
 
                 let selected_game = app.config.selected_game.clone().unwrap_or_default();
                 let mut selected_preset: Option<&KnownGamePreset> = None;
-                let presets: Vec<&KnownGamePreset> = KNOWN_GAMES
-                    .iter()
-                    .filter(|preset| preset.is_competitive)
-                    .collect();
+                let presets: Vec<&KnownGamePreset> = KNOWN_GAMES.iter().collect();
                 let column_count = if ui.available_width() >= 700.0 { 4 } else { 2 };
                 for chunk in presets.chunks(column_count) {
                     ui.columns(column_count, |columns| {
@@ -73,9 +76,14 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                 if let Some(preset) = selected_preset {
                     if !preset.matches_exe(&selected_game) {
                         let had_background_cleanup = app.config.kill_background_processes;
-                        app.config.select_competitive_game(preset.exe_name);
+                        if preset.is_competitive {
+                            app.config.select_competitive_game(preset.exe_name);
+                        } else {
+                            app.config.select_game(preset.exe_name);
+                        }
                         app.save_config();
-                        if had_background_cleanup
+                        if preset.is_competitive
+                            && had_background_cleanup
                             && app
                                 .settings_status
                                 .as_deref()
@@ -90,33 +98,22 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                 }
 
                 ui.add_space(14.0);
-                let current_game = app.config.selected_game.clone().unwrap_or_default();
-                let current_file = normalize_exe_name(&current_game);
-                let current_name = KNOWN_GAMES
-                    .iter()
-                    .find(|preset| preset.matches_exe(&current_game))
-                    .map(|preset| preset.display_name)
-                    .unwrap_or(if current_file.is_empty() {
-                        "尚未选择"
-                    } else {
-                        "自定义游戏"
-                    });
+                let current_name = current_game_label(app);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new("当前游戏")
                             .size(12.0)
                             .color(p.text_secondary),
                     );
-                    widgets::status_badge(ui, current_name, p.accent_text);
+                    widgets::status_badge(ui, &current_name, p.accent_text);
                 });
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new(
-                        "预设选择后自动保存。保留游戏、反作弊、语音和同步进程，不裁剪内存；优先级提升需手动开启。",
-                    )
-                    .size(12.0)
-                    .color(p.text_secondary),
+                    egui::RichText::new("选择常玩的游戏；竞技预设会自动关闭后台进程清理。")
+                        .size(12.0)
+                        .color(p.text_primary),
                 );
+                detected_games_section(app, ui);
             });
 
             ui.add_space(14.0);
@@ -125,10 +122,10 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                 widgets::section_header(ui, "一键加速选项");
                 ui.label(
                     egui::RichText::new(
-                        "这些选项只影响「启动加速」后的临时会话，结束时会恢复原设置；系统优化页的修改才会持续生效。",
+                        "以下选项仅在启动加速后生效，结束加速或退出时恢复原设置；关闭后台进程只处理清理名单中的程序，请先保存工作。",
                     )
                     .size(12.0)
-                    .color(p.text_secondary),
+                    .color(p.text_primary),
                 );
                 ui.add_space(14.0);
 
@@ -137,34 +134,38 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     ui,
                     &mut app.config.enable_high_perf_power,
                     "高性能电源计划",
-                    "使用机器支持的高性能计划；停止加速或正常退出时恢复原计划。",
+                    "",
                 );
                 row_separator(ui);
                 changed |= config_row(
                     ui,
                     &mut app.config.enable_game_mode,
                     "Windows 游戏模式",
-                    "启用系统内置游戏模式；停止加速或正常退出时恢复原值。",
+                    "",
                 );
                 row_separator(ui);
                 changed |= config_row(
                     ui,
                     &mut app.config.kill_background_processes,
                     "关闭后台进程",
-                    "仅处理明确加入清理名单的程序。关闭前请保存工作，默认不启用。",
+                    "只关闭清理名单中的程序，请先保存工作。",
                 );
                 row_separator(ui);
                 changed |= config_row(
                     ui,
                     &mut app.config.set_high_priority,
                     "提升目标游戏优先级",
-                    "仅将当前目标游戏的运行进程设为高于正常优先级；在游戏运行时开始加速生效，停止或退出时恢复。",
+                    "",
                 );
                 if changed {
                     app.save_config();
                 }
-                ui.add_space(12.0);
+                row_separator(ui);
+                game_profile_section(app, ui);
+                row_separator(ui);
                 blacklist_editor(app, ui);
+                row_separator(ui);
+                whitelist_editor(app, ui);
             });
 
             ui.add_space(14.0);
@@ -172,27 +173,54 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                 ui.set_min_width(ui.available_width());
                 widgets::section_header(ui, "游戏可执行文件");
                 ui.label(
-                    egui::RichText::new("游戏 EXE 文件名或完整路径")
+                    egui::RichText::new("游戏 EXE 文件名或完整路径（支持任意游戏）")
                         .size(14.0)
                         .color(p.text_primary),
                 );
                 ui.add_space(8.0);
                 let mut game = app.config.selected_game.clone().unwrap_or_default();
-                let text_edit = egui::TextEdit::singleline(&mut game)
-                    .hint_text("例如 game.exe 或 E:\\Games\\game.exe")
-                    .desired_width(ui.available_width());
-                if ui.add(text_edit).changed() {
-                    app.config.selected_game = if game.is_empty() { None } else { Some(game) };
+                let mut browse = false;
+                ui.horizontal(|ui| {
+                    const BROWSE_BUTTON_WIDTH: f32 = 104.0;
+                    const ROW_GAP: f32 = 8.0;
+                    let edit_width = (ui.available_width() - BROWSE_BUTTON_WIDTH - ROW_GAP).max(120.0);
+                    let text_edit = egui::TextEdit::singleline(&mut game)
+                        .hint_text("例如 game.exe 或 E:\\Games\\game.exe")
+                        .desired_width(edit_width);
+                    if ui.add(text_edit).changed() {
+                        app.config.selected_game = if game.is_empty() {
+                            None
+                        } else {
+                            Some(game.clone())
+                        };
+                    }
+                    if ui
+                        .add(
+                            theme::secondary_button(ui, "浏览 EXE…")
+                                .min_size(egui::vec2(BROWSE_BUTTON_WIDTH, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        browse = true;
+                    }
+                });
+                if browse {
+                    if let Some(path) = crate::core::file_dialog::pick_executable() {
+                        app.config.selected_game = Some(path.display().to_string());
+                        app.save_config();
+                        if app
+                            .settings_status
+                            .as_deref()
+                            .is_some_and(|status| status.starts_with('✓'))
+                        {
+                            app.settings_status = Some("✓ 已选择游戏可执行文件".to_string());
+                        }
+                    }
                 }
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(
-                        "文件名用于识别游戏进程。若要设置显卡偏好，请在「显卡设置」页填写完整路径。",
-                    )
-                    .size(12.0)
-                    .color(p.text_secondary),
-                );
             });
+
+            ui.add_space(14.0);
+            hardware_card(ui, &snapshot);
 
             ui.add_space(14.0);
             theme::card_frame(ui).show(ui, |ui| {
@@ -214,10 +242,10 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                 ui.add_space(10.0);
                 ui.label(
                     egui::RichText::new(
-                        "应用启动后只进行监控。游戏结束后，点击「停止加速」恢复原设置。部分系统操作需要管理员权限。",
+                        "应用启动后只进行监控，游戏结束后点击「停止加速」恢复原设置；部分操作需要管理员权限。",
                     )
                     .size(12.0)
-                    .color(p.text_secondary),
+                    .color(p.text_primary),
                 );
                 ui.add_space(10.0);
                 ui.label(
@@ -268,6 +296,180 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     }
 }
 
+fn format_vram(mb: u64) -> String {
+    if mb >= 1024 {
+        let gb = mb as f64 / 1024.0;
+        if (gb - gb.round()).abs() < 0.05 {
+            format!("{gb:.0} GB")
+        } else {
+            format!("{gb:.1} GB")
+        }
+    } else {
+        format!("{mb} MB")
+    }
+}
+
+fn driver_summary(version: &str, date: &str) -> String {
+    let version = version.trim();
+    let date = date.trim();
+    match (version.is_empty(), date.is_empty()) {
+        (false, false) => format!("驱动 {version}，日期 {date}"),
+        (false, true) => format!("驱动 {version}"),
+        (true, false) => format!("驱动日期 {date}"),
+        (true, true) => String::new(),
+    }
+}
+
+fn hardware_card(ui: &mut egui::Ui, stats: &crate::monitor::SystemStats) {
+    let p = theme::current(ui.ctx());
+    theme::card_frame(ui).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        widgets::section_header(ui, "本机硬件");
+        ui.label(
+            egui::RichText::new("启动时自动检测的 CPU、内存与显卡信息。")
+                .size(12.0)
+                .color(p.text_primary),
+        );
+        ui.add_space(10.0);
+
+        let has_data = !stats.cpu_name.is_empty()
+            || stats.ram_total_gb > 0.0
+            || !stats.hardware_gpus.is_empty()
+            || !stats.gpu_name.is_empty()
+            || stats.gpu_detected;
+        if !has_data {
+            ui.label(
+                egui::RichText::new("正在检测本机硬件…")
+                    .size(12.5)
+                    .color(p.text_secondary),
+            );
+            return;
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("处理器")
+                    .size(12.5)
+                    .color(p.text_secondary),
+            );
+            ui.label(
+                egui::RichText::new(if stats.cpu_name.is_empty() {
+                    "未识别"
+                } else {
+                    &stats.cpu_name
+                })
+                .size(12.5)
+                .color(p.text_primary),
+            );
+            if stats.cpu_cores > 0 || stats.cpu_threads > 0 {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} 核 / {} 线程",
+                        stats.cpu_cores, stats.cpu_threads
+                    ))
+                    .size(12.0)
+                    .color(p.text_secondary),
+                );
+            }
+        });
+        if stats.ram_total_gb > 0.0 {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("内存")
+                        .size(12.5)
+                        .color(p.text_secondary),
+                );
+                ui.label(
+                    egui::RichText::new(format!("{:.1} GB", stats.ram_total_gb))
+                        .size(12.5)
+                        .color(p.text_primary),
+                );
+            });
+        }
+
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new("显卡")
+                .size(12.5)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(4.0);
+        if !stats.hardware_gpus.is_empty() {
+            for (index, gpu) in stats.hardware_gpus.iter().enumerate() {
+                if index > 0 {
+                    ui.add_space(4.0);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(if gpu.name.is_empty() {
+                            "未识别显卡"
+                        } else {
+                            &gpu.name
+                        })
+                        .size(12.5)
+                        .strong()
+                        .color(p.text_primary),
+                    );
+                    if gpu.is_primary {
+                        widgets::status_badge(ui, "当前监控", p.accent_text);
+                    }
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "专用显存 {}",
+                            format_vram(gpu.dedicated_vram_mb)
+                        ))
+                        .size(12.0)
+                        .color(p.text_secondary),
+                    );
+                    let driver = driver_summary(&gpu.driver_version, &gpu.driver_date);
+                    if !driver.is_empty() {
+                        ui.label(
+                            egui::RichText::new(driver)
+                                .size(12.0)
+                                .color(p.text_secondary),
+                        );
+                    }
+                });
+            }
+        } else if !stats.gpu_name.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(&stats.gpu_name)
+                        .size(12.5)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                widgets::status_badge(ui, "当前监控", p.accent_text);
+                if stats.gpu_mem_total_mb > 0 {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "专用显存 {}",
+                            format_vram(stats.gpu_mem_total_mb)
+                        ))
+                        .size(12.0)
+                        .color(p.text_secondary),
+                    );
+                }
+                let driver = driver_summary(&stats.gpu_driver, "");
+                if !driver.is_empty() {
+                    ui.label(
+                        egui::RichText::new(driver)
+                            .size(12.0)
+                            .color(p.text_secondary),
+                    );
+                }
+            });
+        } else {
+            ui.label(
+                egui::RichText::new("未检测到显卡")
+                    .size(12.0)
+                    .color(p.text_secondary),
+            );
+        }
+    });
+}
+
 fn blacklist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     let p = theme::current(ui.ctx());
     let whitelist = app.config.whitelist.clone();
@@ -295,7 +497,7 @@ fn blacklist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
             );
             let cleanup = egui::Button::new(
                 egui::RichText::new("清理无效项")
-                    .size(11.5)
+                    .size(12.0)
                     .color(p.warning),
             )
             .fill(p.warning_bg)
@@ -310,7 +512,7 @@ fn blacklist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
         if total > 0 {
             let clear = egui::Button::new(
                 egui::RichText::new("一键清空")
-                    .size(11.5)
+                    .size(12.0)
                     .color(p.text_secondary),
             )
             .fill(p.surface)
@@ -325,9 +527,9 @@ fn blacklist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     });
     ui.add_space(3.0);
     ui.label(
-        egui::RichText::new("仅在开启「关闭后台进程」且启动加速时生效")
-            .size(11.0)
-            .color(p.text_dim),
+        egui::RichText::new("仅在开启「关闭后台进程」并启动加速时生效。")
+            .size(12.0)
+            .color(p.text_primary),
     );
     ui.add_space(8.0);
 
@@ -338,7 +540,7 @@ fn blacklist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     if names.is_empty() {
         ui.label(
             egui::RichText::new("尚未添加清理名单")
-                .size(11.5)
+                .size(12.0)
                 .color(p.text_dim),
         );
     } else {
@@ -398,7 +600,7 @@ fn blacklist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                 format!("展开其余 {} 项 ▼", total - 6)
             };
             let toggle =
-                egui::Button::new(egui::RichText::new(label).size(11.5).color(p.accent_text))
+                egui::Button::new(egui::RichText::new(label).size(12.0).color(p.accent_text))
                     .fill(egui::Color32::TRANSPARENT)
                     .stroke(egui::Stroke::NONE)
                     .rounding(egui::Rounding::same(6.0))
@@ -491,6 +693,405 @@ fn blacklist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     }
 }
 
+struct WhitelistEntry {
+    name: String,
+    is_default: bool,
+}
+
+fn default_whitelist_names() -> HashSet<String> {
+    crate::config::AppConfig::default()
+        .whitelist
+        .iter()
+        .map(|entry| normalize_exe_name(entry))
+        .collect()
+}
+
+fn sorted_whitelist_entries(
+    whitelist: &HashSet<String>,
+    defaults: &HashSet<String>,
+) -> Vec<WhitelistEntry> {
+    let mut entries: Vec<WhitelistEntry> = whitelist
+        .iter()
+        .map(|name| WhitelistEntry {
+            name: name.clone(),
+            is_default: defaults.contains(&normalize_exe_name(name)),
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        a.is_default
+            .cmp(&b.is_default)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    entries
+}
+
+fn finish_settings_change(app: &mut GameAcceleratorApp, message: &str) {
+    app.sync_process_list_flags();
+    app.save_config();
+    if app
+        .settings_status
+        .as_deref()
+        .is_some_and(|status| status.starts_with('✓'))
+    {
+        app.settings_status = Some(message.to_string());
+    }
+}
+
+fn whitelist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
+    let p = theme::current(ui.ctx());
+    let input_id = egui::Id::new("settings_whitelist_input");
+    let expanded_id = egui::Id::new("settings_whitelist_expanded");
+    let mut input = ui.data_mut(|data| data.get_temp_mut_or_default::<String>(input_id).clone());
+    let mut expanded = ui.data_mut(|data| data.get_temp::<bool>(expanded_id).unwrap_or(false));
+
+    let defaults = default_whitelist_names();
+    let entries = sorted_whitelist_entries(&app.config.whitelist, &defaults);
+    let total = entries.len();
+    let user_count = entries.iter().filter(|entry| !entry.is_default).count();
+    let default_count = total - user_count;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new(format!("保护名单（用户白名单）({} 项)", total))
+                .size(12.5)
+                .strong()
+                .color(p.text_primary),
+        );
+        if user_count > 0 {
+            widgets::status_badge(ui, &format!("自定义 {} 项", user_count), p.accent_text);
+        }
+        if default_count > 0 {
+            widgets::status_badge(
+                ui,
+                &format!("默认只读 {} 项", default_count),
+                p.text_secondary,
+            );
+        }
+    });
+    ui.add_space(3.0);
+    ui.label(
+        egui::RichText::new("名单中的进程不会被结束或清理；系统关键进程与游戏平台默认受保护。")
+            .size(12.0)
+            .color(p.text_primary),
+    );
+    ui.add_space(8.0);
+
+    let mut remove: Option<String> = None;
+    let collapsed = total > 6 && !expanded;
+    let visible_count = if collapsed { 6 } else { total };
+    if entries.is_empty() {
+        ui.label(
+            egui::RichText::new("保护名单为空")
+                .size(12.0)
+                .color(p.text_dim),
+        );
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            for entry in entries.iter().take(visible_count) {
+                if entry.is_default {
+                    let pill = egui::Button::new(
+                        egui::RichText::new(&entry.name)
+                            .size(12.0)
+                            .color(p.text_dim),
+                    )
+                    .fill(p.surface)
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        theme::with_alpha(p.card_border, 160),
+                    ))
+                    .rounding(egui::Rounding::same(8.0));
+                    ui.add(pill).on_hover_text("默认保护项，只读，不可移除");
+                } else {
+                    let mut text = egui::text::LayoutJob::default();
+                    text.append(
+                        &entry.name,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: egui::FontId::proportional(11.5),
+                            color: p.text_secondary,
+                            ..Default::default()
+                        },
+                    );
+                    text.append(
+                        "  ×",
+                        0.0,
+                        egui::TextFormat {
+                            font_id: egui::FontId::proportional(11.5),
+                            color: p.danger,
+                            ..Default::default()
+                        },
+                    );
+                    let pill = egui::Button::new(text)
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(1.0_f32, p.card_border))
+                        .rounding(egui::Rounding::same(8.0));
+                    if ui.add(pill).on_hover_text("从保护名单移除").clicked() {
+                        remove = Some(entry.name.clone());
+                    }
+                }
+            }
+        });
+        if total > 6 {
+            ui.add_space(4.0);
+            let label = if expanded {
+                "收起 ▲".to_string()
+            } else {
+                format!("展开其余 {} 项 ▼", total - 6)
+            };
+            let toggle =
+                egui::Button::new(egui::RichText::new(label).size(12.0).color(p.accent_text))
+                    .fill(egui::Color32::TRANSPARENT)
+                    .stroke(egui::Stroke::NONE)
+                    .rounding(egui::Rounding::same(6.0))
+                    .min_size(egui::vec2(96.0, 22.0));
+            if ui.add(toggle).clicked() {
+                expanded = !expanded;
+            }
+        }
+    }
+
+    ui.add_space(8.0);
+    let mut add = false;
+    ui.horizontal(|ui| {
+        let width = (ui.available_width() - 96.0).max(80.0);
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut input)
+                .hint_text("输入进程名或路径，例如 chrome.exe")
+                .desired_width(width),
+        );
+        add = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        if ui
+            .add(theme::secondary_button(ui, "添加").min_size(egui::vec2(64.0, 32.0)))
+            .clicked()
+        {
+            add = true;
+        }
+    });
+
+    if let Some(entry) = remove {
+        let normalized = normalize_exe_name(&entry);
+        if !normalized.is_empty() && !defaults.contains(&normalized) {
+            let before = app.config.whitelist.len();
+            app.config
+                .whitelist
+                .retain(|candidate| normalize_exe_name(candidate) != normalized);
+            if app.config.whitelist.len() < before {
+                finish_settings_change(app, "✓ 已从保护名单移除");
+            }
+        }
+    }
+    if add {
+        let name = normalize_exe_name(&input);
+        if name.is_empty() {
+            app.settings_status = Some("⚠ 请输入进程名或可执行文件路径".to_string());
+        } else if is_protected_process(&name) {
+            app.settings_status = Some("⚠ 该进程属于内置受保护进程，无需加入保护名单".to_string());
+        } else if matches_process_name(&name, &app.config.whitelist) {
+            app.settings_status = Some("⚠ 该进程已在保护名单中".to_string());
+        } else {
+            let summary = add_names_to_list(
+                &mut app.config.whitelist,
+                &mut app.config.blacklist,
+                &[name],
+            );
+            if summary.added > 0 {
+                input.clear();
+                let message = if summary.conflicts_removed > 0 {
+                    format!(
+                        "✓ 已加入保护名单，并从清理名单移除 {} 项冲突条目",
+                        summary.conflicts_removed
+                    )
+                } else {
+                    "✓ 已加入保护名单".to_string()
+                };
+                finish_settings_change(app, &message);
+            } else if summary.already_listed > 0 {
+                app.settings_status = Some("⚠ 该进程已在保护名单中".to_string());
+            }
+        }
+    }
+
+    ui.data_mut(|data| {
+        data.insert_temp(input_id, input);
+        data.insert_temp(expanded_id, expanded);
+    });
+}
+
+fn selection_matches_detected(selected_game: &str, game: &DetectedGame) -> bool {
+    let selected_name = normalize_exe_name(selected_game);
+    if selected_name.is_empty() {
+        return false;
+    }
+    if selected_name == normalize_exe_name(&game.exe_name) {
+        return true;
+    }
+    let selected_path = selected_game
+        .trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .to_lowercase();
+    let game_path = game
+        .exe_path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_lowercase();
+    selected_path == game_path
+}
+
+fn current_game_label(app: &GameAcceleratorApp) -> String {
+    let selected_game = app.config.selected_game.clone().unwrap_or_default();
+    if let Some(preset) = KNOWN_GAMES
+        .iter()
+        .find(|preset| preset.matches_exe(&selected_game))
+    {
+        return preset.display_name.to_string();
+    }
+    if let Some(game) = app
+        .detected_games
+        .iter()
+        .find(|game| selection_matches_detected(&selected_game, game))
+    {
+        return game.display_name.clone();
+    }
+    if normalize_exe_name(&selected_game).is_empty() {
+        "尚未选择".to_string()
+    } else {
+        "自定义游戏".to_string()
+    }
+}
+
+fn detected_games_section(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
+    let p = theme::current(ui.ctx());
+    ui.add_space(12.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new("已检测到的游戏")
+                .size(12.5)
+                .strong()
+                .color(p.text_primary),
+        );
+        widgets::status_badge(
+            ui,
+            &format!("{} 个", app.detected_games.len()),
+            p.accent_text,
+        );
+    });
+    ui.add_space(4.0);
+    if app.detected_games.is_empty() {
+        ui.label(
+            egui::RichText::new("尚未检测到已安装游戏，可在下方手动填写游戏 EXE。")
+                .size(12.0)
+                .color(p.text_secondary),
+        );
+        return;
+    }
+    let selected_game = app.config.selected_game.clone().unwrap_or_default();
+    let clicked = if app.detected_games.len() > 4 {
+        egui::ScrollArea::vertical()
+            .id_salt("settings_detected_games")
+            .max_height(DETECTED_LIST_SCROLL_HEIGHT)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                detected_games_rows(ui, &app.detected_games, &selected_game)
+            })
+            .inner
+    } else {
+        detected_games_rows(ui, &app.detected_games, &selected_game)
+    };
+    if let Some((exe_name, display_name, competitive)) = clicked {
+        apply_detected_selection(app, &exe_name, &display_name, competitive);
+    }
+}
+
+fn detected_games_rows(
+    ui: &mut egui::Ui,
+    games: &[DetectedGame],
+    selected_game: &str,
+) -> Option<(String, String, bool)> {
+    let mut clicked = None;
+    for (index, game) in games.iter().enumerate() {
+        let selected = selection_matches_detected(selected_game, game);
+        if detected_game_row(ui, game, selected) && !selected {
+            let competitive = KNOWN_GAMES
+                .iter()
+                .any(|preset| preset.is_competitive && preset.matches_exe(&game.exe_name));
+            clicked = Some((
+                game.exe_name.clone(),
+                game.display_name.clone(),
+                competitive,
+            ));
+        }
+        if index + 1 < games.len() {
+            ui.add_space(6.0);
+        }
+    }
+    clicked
+}
+
+fn detected_game_row(ui: &mut egui::Ui, game: &DetectedGame, selected: bool) -> bool {
+    let p = theme::current(ui.ctx());
+    let width = ui.available_width();
+    let frame = egui::Frame::none()
+        .fill(if selected { p.accent_bg } else { p.card_bg })
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            if selected { p.accent } else { p.divider },
+        ))
+        .rounding(egui::Rounding::same(8.0))
+        .inner_margin(egui::Margin::same(8.0))
+        .show(ui, |ui| {
+            ui.set_min_width((width - 16.0).max(60.0));
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(&game.display_name)
+                        .size(12.5)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                widgets::status_badge(ui, game.source, p.accent_text);
+                if selected {
+                    widgets::status_badge(ui, "已选择", p.accent_text);
+                }
+            });
+            let path_text = game.exe_path.display().to_string();
+            ui.add(
+                egui::Label::new(egui::RichText::new(&path_text).size(11.5).color(p.text_dim))
+                    .truncate(),
+            )
+            .on_hover_text(path_text);
+        });
+    let response = ui.interact(
+        frame.response.rect,
+        ui.make_persistent_id(("settings_detected_game", &game.id, &game.exe_path)),
+        egui::Sense::click(),
+    );
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+fn apply_detected_selection(
+    app: &mut GameAcceleratorApp,
+    exe_name: &str,
+    display_name: &str,
+    competitive: bool,
+) {
+    if competitive {
+        app.config.select_competitive_game(exe_name);
+    } else {
+        app.config.select_game(exe_name);
+    }
+    app.save_config();
+    if app
+        .settings_status
+        .as_deref()
+        .is_some_and(|status| status.starts_with('✓'))
+    {
+        app.settings_status = Some(format!("✓ 已选择 {}", display_name));
+    }
+}
+
 fn preset_button(
     ui: &mut egui::Ui,
     name: &str,
@@ -573,4 +1174,182 @@ fn row_separator(ui: &mut egui::Ui) {
     ui.add_space(12.0);
     ui.separator();
     ui.add_space(12.0);
+}
+
+fn profile_row_description(override_value: Option<bool>, global: bool) -> String {
+    let label = |value: bool| if value { "开启" } else { "关闭" };
+    match override_value {
+        Some(value) => format!("当前游戏：{}（全局默认：{}）", label(value), label(global)),
+        None => format!("跟随全局默认：{}", label(global)),
+    }
+}
+
+fn game_profile_section(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
+    let p = theme::current(ui.ctx());
+    let selected_game = app.config.selected_game.clone().unwrap_or_default();
+    let key = crate::config::AppConfig::profile_key_for_game(&selected_game);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new("当前游戏配置")
+                .size(13.0)
+                .strong()
+                .color(p.text_primary),
+        );
+        match &key {
+            Some(key) => {
+                widgets::status_badge(
+                    ui,
+                    crate::app::game_display_name(&selected_game),
+                    p.accent_text,
+                );
+                widgets::status_badge(ui, key, p.text_secondary);
+                if app.config.has_custom_profile(&selected_game) {
+                    widgets::status_badge(ui, "已自定义", p.accent_text);
+                } else {
+                    widgets::status_badge(ui, "跟随全局默认", p.text_secondary);
+                }
+            }
+            None => {
+                widgets::status_badge(ui, "尚未选择游戏", p.text_secondary);
+            }
+        }
+    });
+    if key.is_none() {
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("请先选择或填写游戏；「关闭后台进程」始终为全局设置。")
+                .size(12.0)
+                .color(p.text_primary),
+        );
+        return;
+    }
+
+    let profile = app
+        .config
+        .profile_for_selected()
+        .cloned()
+        .unwrap_or_default();
+    let customized = !profile.is_empty();
+    ui.add_space(3.0);
+    ui.label(
+        egui::RichText::new("以下选项仅对当前游戏生效，未自定义项跟随全局默认。")
+            .size(12.0)
+            .color(p.text_primary),
+    );
+    ui.add_space(6.0);
+
+    let mut profile_changed = false;
+    let high_perf = app.config.effective_high_perf_power();
+    let game_mode = app.config.effective_game_mode();
+    let high_priority = app.config.effective_high_priority();
+
+    if widgets::toggle_row(
+        ui,
+        "高性能电源计划",
+        &profile_row_description(
+            profile.enable_high_perf_power,
+            app.config.enable_high_perf_power,
+        ),
+        high_perf,
+    ) {
+        app.config.set_profile_override(
+            &selected_game,
+            ProfileField::HighPerfPower,
+            Some(!high_perf),
+        );
+        profile_changed = true;
+    }
+    row_separator(ui);
+    if widgets::toggle_row(
+        ui,
+        "Windows 游戏模式",
+        &profile_row_description(profile.enable_game_mode, app.config.enable_game_mode),
+        game_mode,
+    ) {
+        app.config
+            .set_profile_override(&selected_game, ProfileField::GameMode, Some(!game_mode));
+        profile_changed = true;
+    }
+    row_separator(ui);
+    if widgets::toggle_row(
+        ui,
+        "目标游戏优先级",
+        &profile_row_description(profile.set_high_priority, app.config.set_high_priority),
+        high_priority,
+    ) {
+        app.config.set_profile_override(
+            &selected_game,
+            ProfileField::HighPriority,
+            Some(!high_priority),
+        );
+        profile_changed = true;
+    }
+
+    ui.add_space(10.0);
+    if customized
+        && ui
+            .add(theme::secondary_button(ui, "恢复跟随全局默认"))
+            .clicked()
+    {
+        app.config.clear_profile(&selected_game);
+        profile_changed = true;
+    }
+
+    if profile_changed {
+        app.save_config();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whitelist_entries_place_user_items_before_read_only_defaults() {
+        let defaults = default_whitelist_names();
+        let mut whitelist = HashSet::new();
+        whitelist.insert("System".to_string());
+        whitelist.insert("svchost.exe".to_string());
+        whitelist.insert("custom-tool.exe".to_string());
+
+        let entries = sorted_whitelist_entries(&whitelist, &defaults);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].name, "custom-tool.exe");
+        assert!(!entries[0].is_default);
+        assert!(entries[1].is_default);
+        assert!(entries[2].is_default);
+    }
+
+    #[test]
+    fn formats_gpu_memory_and_driver_summary() {
+        assert_eq!(format_vram(8192), "8 GB");
+        assert_eq!(format_vram(1536), "1.5 GB");
+        assert_eq!(format_vram(512), "512 MB");
+        assert_eq!(
+            driver_summary("31.0.15.3699", "10-12-2023"),
+            "驱动 31.0.15.3699，日期 10-12-2023"
+        );
+        assert_eq!(driver_summary("31.0.15.3699", ""), "驱动 31.0.15.3699");
+        assert_eq!(driver_summary("", "10-12-2023"), "驱动日期 10-12-2023");
+        assert_eq!(driver_summary("", " "), "");
+    }
+
+    #[test]
+    fn detected_selection_matches_exe_name_or_full_path() {
+        let game = DetectedGame {
+            id: "custom-game".to_string(),
+            display_name: "Custom Game".to_string(),
+            exe_name: "CustomGame.exe".to_string(),
+            exe_path: std::path::PathBuf::from(r"D:\Games\Custom Game\CustomGame.exe"),
+            source: "Steam",
+            is_competitive: false,
+        };
+        assert!(selection_matches_detected("customgame.exe", &game));
+        assert!(selection_matches_detected(
+            r"d:/games/custom game/customgame.exe",
+            &game
+        ));
+        assert!(!selection_matches_detected("other.exe", &game));
+        assert!(!selection_matches_detected("", &game));
+    }
 }

@@ -8,16 +8,33 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-release:
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
+
+      - name: Verify release notes
+        shell: pwsh
+        run: |
+          $notesPath = Join-Path 'docs/release-notes' "${env:GITHUB_REF_NAME}.md"
+          if (-not (Test-Path -LiteralPath $notesPath -PathType Leaf)) {
+            throw "Missing release notes file: $notesPath. Add docs/release-notes/${env:GITHUB_REF_NAME}.md before tagging."
+          }
+          if ((Get-Item -LiteralPath $notesPath).Length -eq 0) {
+            throw "Release notes file is empty: $notesPath."
+          }
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: "1.96.0"
           components: clippy, rustfmt
 
       - name: Cache cargo
@@ -40,7 +57,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --locked --all-targets --release -- -W clippy::all
+        run: cargo clippy --locked --all-targets --release -- -D warnings
 
       - name: Test
         run: cargo test --locked --release
@@ -55,7 +72,12 @@ jobs:
           New-Item -ItemType Directory -Path $reportDir -Force | Out-Null
           $reportPath = Join-Path $reportDir 'diagnostics.toml'
           $arguments = '--config-dir "{0}" --diagnose "{1}"' -f $reportDir, $reportPath
-          $process = Start-Process -FilePath '.\target\release\game-accelerator.exe' -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
+          $process = Start-Process -FilePath '.\target\release\game-accelerator.exe' -ArgumentList $arguments -WindowStyle Hidden -PassThru
+          if (-not $process.WaitForExit(60000)) {
+            try { $process.Kill() } catch {}
+            throw 'Diagnostics timed out after 60 seconds.'
+          }
+          $process.Refresh()
           if ($process.ExitCode -ne 0) {
             throw "Diagnostics failed with exit code $($process.ExitCode)."
           }
@@ -64,6 +86,45 @@ jobs:
           }
           if ((Get-Item -LiteralPath $reportPath).Length -eq 0) {
             throw 'The diagnostic report is empty.'
+          }
+
+          $report = Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8
+          if ($report -notmatch '(?m)^read_only\s*=\s*true\s*$') {
+            throw 'Diagnostic report is not marked read_only = true.'
+          }
+
+          $manifest = Get-Content -LiteralPath 'Cargo.toml' -Raw -Encoding UTF8
+          $packageMatch = [regex]::Match($manifest, '(?ms)^\[package\]\s*(?<package>.*?)(?=^\[|\z)')
+          $versionMatch = [regex]::Match($packageMatch.Groups['package'].Value, '(?m)^version\s*=\s*"([^"]+)"')
+          if (-not $versionMatch.Success) {
+            throw 'Cannot read the package version from Cargo.toml.'
+          }
+          $expectedVersion = $versionMatch.Groups[1].Value
+          if ($report -notmatch ('(?m)^version\s*=\s*"' + [regex]::Escape($expectedVersion) + '"\s*$')) {
+            throw "Diagnostic report version does not match Cargo.toml version $expectedVersion."
+          }
+
+          if ($report -notmatch '(?m)^cpu_name\s*=\s*"[^"]+"\s*$') {
+            throw 'Diagnostic report has an empty cpu_name.'
+          }
+          $threadsMatch = [regex]::Match($report, '(?m)^cpu_threads\s*=\s*(\d+)\s*$')
+          if (-not $threadsMatch.Success -or [int]$threadsMatch.Groups[1].Value -le 0) {
+            throw 'Diagnostic report has no CPU threads.'
+          }
+          $ramMatch = [regex]::Match($report, '(?m)^ram_total_gb\s*=\s*([0-9.]+)\s*$')
+          if (-not $ramMatch.Success -or [double]::Parse($ramMatch.Groups[1].Value, [System.Globalization.CultureInfo]::InvariantCulture) -le 0) {
+            throw 'Diagnostic report has no total RAM.'
+          }
+
+          $configMatch = [regex]::Match($report, '(?m)^config_path\s*=\s*"((?:[^"\\]|\\.)*)"\s*$')
+          if (-not $configMatch.Success) {
+            throw 'Diagnostic report is missing config_path.'
+          }
+          $configPath = $configMatch.Groups[1].Value -replace '\\\\', '\'
+          $expectedRoot = [System.IO.Path]::GetFullPath($reportDir).TrimEnd('\') + '\'
+          $resolvedConfig = [System.IO.Path]::GetFullPath($configPath)
+          if (-not $resolvedConfig.StartsWith($expectedRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Diagnostic config path is outside the temporary config directory: $resolvedConfig"
           }
 
       - name: Package portable app
@@ -84,6 +145,40 @@ jobs:
         shell: pwsh
         run: .\scripts\build-installer.ps1 -SkipBuild
 
+      - name: Verify packaged artifacts
+        shell: pwsh
+        run: |
+          $manifest = Get-Content -LiteralPath 'Cargo.toml' -Raw -Encoding UTF8
+          $packageMatch = [regex]::Match($manifest, '(?ms)^\[package\]\s*(?<package>.*?)(?=^\[|\z)')
+          $versionMatch = [regex]::Match($packageMatch.Groups['package'].Value, '(?m)^version\s*=\s*"([^"]+)"')
+          if (-not $versionMatch.Success) {
+            throw 'Cannot read the package version from Cargo.toml.'
+          }
+          $version = $versionMatch.Groups[1].Value
+          $zipPath = "dist/GameAccelerator-$version-windows-x64.zip"
+          $msiPath = "dist/GameAccelerator-$version-windows-x64.msi"
+          foreach ($artifact in @($zipPath, $msiPath)) {
+            if (-not (Test-Path -LiteralPath $artifact -PathType Leaf)) {
+              throw "Missing packaged artifact: $artifact"
+            }
+            $checksumPath = "$artifact.sha256"
+            if (-not (Test-Path -LiteralPath $checksumPath -PathType Leaf)) {
+              throw "Missing checksum file: $checksumPath"
+            }
+            $expected = ((Get-Content -LiteralPath $checksumPath -Raw).Trim() -split '\s+')[0]
+            $actual = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash
+            if ($actual -ne $expected) {
+              throw "SHA256 mismatch for $artifact."
+            }
+          }
+          $entries = & tar -tf $zipPath
+          if ($LASTEXITCODE -ne 0) {
+            throw "Unable to list ZIP contents: $zipPath"
+          }
+          if ($entries | Where-Object { $_ -match '(^|/)data(/|$)' }) {
+            throw "Portable ZIP must not contain user data: $zipPath"
+          }
+
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -95,4 +190,6 @@ jobs:
             dist/GameAccelerator-*-windows-x64.msi.sha256
             dist/GameAccelerator/SHA256SUMS.txt
           fail_on_unmatched_files: true
-          generate_release_notes: true
+          generate_release_notes: false
+          body_path: docs/release-notes/${{ github.ref_name }}.md
+          overwrite_files: true

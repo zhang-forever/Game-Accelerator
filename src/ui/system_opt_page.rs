@@ -56,7 +56,7 @@ fn show_system_settings(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             widgets::notice(
                 ui,
-                "此页的修改会直接写入 Windows 并持续生效。一键加速的临时设置，请在「性能概览」停止并恢复。",
+                "此页修改会持续生效；一键加速的临时设置在停止加速时恢复。",
                 p.accent_text,
             );
             ui.add_space(14.0);
@@ -102,7 +102,7 @@ fn show_system_settings(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
             if app.session_active() {
                 widgets::notice(
                     ui,
-                    "当前加速会话正在管理电源和游戏模式，请先在「性能概览」停止并恢复，再手动修改。",
+                    "加速进行中，请先在「性能概览」停止加速，再手动修改。",
                     p.warning,
                 );
                 ui.add_space(12.0);
@@ -116,7 +116,7 @@ fn show_system_settings(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     if let Some(enable) = widgets::setting_row(
                         ui,
                         "高性能电源计划",
-                        "使用机器支持的计划。可能增加耗电和温度，效果请在游戏中比较。",
+                        "提高性能，但会增加耗电和发热。",
                         snap.power_high_perf,
                     ) {
                         app.start_action(ActionTarget::System, move || {
@@ -134,7 +134,7 @@ fn show_system_settings(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     if let Some(enable) = widgets::setting_row(
                         ui,
                         "Windows 游戏模式",
-                        "使用 Windows 内置游戏模式。",
+                        "减少后台干扰，专注游戏。",
                         snap.game_mode_on,
                     ) {
                         app.start_action(ActionTarget::System, move || {
@@ -152,7 +152,7 @@ fn show_system_settings(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     if let Some(enable) = widgets::setting_row(
                         ui,
                         "手柄按钮打开 Game Bar",
-                        "控制手柄按钮是否呼出 Game Bar。Win+G 和工具栏本身仍然可用。",
+                        "允许手柄按钮打开 Game Bar；Win+G 仍可随时使用。",
                         snap.game_bar_on,
                     ) {
                         app.start_action(ActionTarget::System, move || {
@@ -174,9 +174,9 @@ fn show_system_settings(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     ui.horizontal_wrapped(|ui| {
                         widgets::status_badge(ui, "需要管理员权限", p.warning);
                         ui.label(
-                            egui::RichText::new("请按实际需要调整")
+                            egui::RichText::new("部分设置需重启生效")
                                 .size(12.0)
-                                .color(p.text_secondary),
+                                .color(p.text_primary),
                         );
                     });
                     ui.add_space(16.0);
@@ -184,7 +184,7 @@ fn show_system_settings(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     if let Some(enable) = widgets::setting_row(
                         ui,
                         "硬件加速 GPU 调度",
-                        "需要硬件与驱动支持，修改后重启电脑生效。不保证每款游戏都受益。",
+                        "修改后需重启电脑，效果取决于硬件和游戏。",
                         snap.hw_gpu_sched_on,
                     ) {
                         app.start_action(ActionTarget::System, move || {
@@ -197,7 +197,7 @@ fn show_system_settings(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     if let Some(pause) = widgets::setting_row(
                         ui,
                         "暂停磁盘索引",
-                        "停止或启动 Windows Search 服务。暂停会影响系统搜索。",
+                        "暂停后系统搜索会变慢，可随时恢复。",
                         snap.search_indexer_running.map(|running| !running),
                     ) {
                         app.start_action(ActionTarget::System, move || {
@@ -212,8 +212,156 @@ fn show_system_settings(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                     }
                 });
             });
+            ui.add_space(14.0);
+            diagnostics_card(app, ui);
             ui.add_space(4.0);
         });
+}
+
+fn diagnostics_card(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
+    let p = theme::current(ui.ctx());
+    theme::card_frame(ui).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        widgets::section_header(ui, "诊断与日志");
+        ui.label(
+            egui::RichText::new(format!(
+                "诊断报告路径：{}",
+                crate::cli::default_diagnostics_path().display()
+            ))
+            .size(12.0)
+            .color(p.text_secondary),
+        );
+        ui.label(
+            egui::RichText::new(format!(
+                "错误日志：{}",
+                crate::error_log::log_path().display()
+            ))
+            .size(12.0)
+            .color(p.text_secondary),
+        );
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(
+                "仅收集运行信息，不会更改系统设置；报告包含本机路径，分享前请检查。",
+            )
+            .size(12.0)
+            .color(p.text_secondary),
+        );
+        ui.add_space(10.0);
+        let busy =
+            app.action_busy || app.is_boosting || app.is_restoring || app.process_refresh_busy;
+        let button_label = if app.action_busy {
+            "正在执行…"
+        } else {
+            "生成诊断报告"
+        };
+        if ui
+            .add_enabled(
+                !busy,
+                theme::secondary_button(ui, button_label).min_size(egui::vec2(140.0, 34.0)),
+            )
+            .clicked()
+        {
+            let path = crate::cli::default_diagnostics_path();
+            app.start_action(ActionTarget::Diagnostics, move || {
+                crate::cli::write_diagnostics(&path)?;
+                Ok(format!(
+                    "✓ 诊断报告已生成：{}（包含机器路径与系统信息）",
+                    path.display()
+                ))
+            });
+        }
+        if let Some(status) = &app.diagnostics_status {
+            ui.add_space(8.0);
+            let color = if status.starts_with('✓') {
+                p.success
+            } else {
+                p.warning
+            };
+            ui.label(egui::RichText::new(status).size(12.0).color(color));
+        }
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(12.0);
+        ui.label(
+            egui::RichText::new("最近加速会话")
+                .size(13.0)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(6.0);
+        if app.session_history.is_empty() {
+            ui.label(
+                egui::RichText::new("暂无加速会话记录。")
+                    .size(12.0)
+                    .color(p.text_secondary),
+            );
+        } else {
+            for record in app.session_history.iter().rev().take(5) {
+                show_session_record(ui, record);
+            }
+        }
+    });
+}
+
+fn show_session_record(ui: &mut egui::Ui, record: &crate::session_ledger::SessionRecord) {
+    let p = theme::current(ui.ctx());
+    let game = record
+        .game
+        .as_deref()
+        .filter(|game| !game.trim().is_empty())
+        .map(crate::app::game_display_name)
+        .unwrap_or("未选择游戏");
+    let (result_label, color) = match record.result.as_str() {
+        crate::session_ledger::RESULT_CLEAN => ("已正常恢复", p.success),
+        crate::session_ledger::RESULT_RESTORE_ERRORS => ("恢复未完成", p.warning),
+        crate::session_ledger::RESULT_ABNORMAL => ("异常退出", p.warning),
+        other => (other, p.warning),
+    };
+    let finished = if record.finished.trim().is_empty() {
+        "未知时间"
+    } else {
+        record.finished.as_str()
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new(format!("{} · {}", finished, game))
+                .size(12.0)
+                .color(p.text_primary),
+        );
+        widgets::pill_badge(
+            ui,
+            result_label,
+            color,
+            if color == p.success {
+                p.success_bg
+            } else {
+                p.warning_bg
+            },
+        );
+        ui.label(
+            egui::RichText::new(format!("用时 {} 秒", record.duration_seconds))
+                .size(11.5)
+                .color(p.text_secondary),
+        );
+    });
+    let mut detail = format!("选项：{}", record.options.summary());
+    if !record.applied.is_empty() {
+        detail.push_str(&format!(" · 已应用：{}", record.applied.join("、")));
+    }
+    ui.label(
+        egui::RichText::new(detail)
+            .size(11.5)
+            .color(p.text_secondary),
+    );
+    if !record.errors.is_empty() {
+        ui.label(
+            egui::RichText::new(format!("错误：{}", record.errors.join("；")))
+                .size(12.0)
+                .color(p.warning),
+        );
+    }
+    ui.add_space(6.0);
 }
 
 fn row_separator(ui: &mut egui::Ui) {
@@ -262,17 +410,13 @@ fn show_startup_items(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                         enabled_count
                     ))
                     .size(12.0)
-                    .color(p.text_dim),
+                    .color(p.text_secondary),
                 );
             });
         });
     });
     ui.add_space(12.0);
-    widgets::notice(
-        ui,
-        "禁用启动项使用 Windows 标准 StartupApproved 机制，不会删除原启动项，随时可重新开启。",
-        p.accent_text,
-    );
+    widgets::notice(ui, "禁用不会删除启动项，可随时重新开启。", p.accent_text);
     if let Some(message) = &app.sysopt_status {
         widgets::notice(
             ui,
@@ -330,12 +474,16 @@ fn show_startup_items(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                             let (title, detail) = if app.startup_refresh_busy {
                                 ("正在读取开机启动项…", "请稍候")
                             } else if app.startup_items.is_empty() {
-                                ("未发现开机启动项", "当前用户和系统级 Run 注册表项为空。")
+                                ("未发现开机启动项", "暂无需要管理的开机启动项。")
                             } else {
                                 ("没有匹配的启动项", "尝试其他名称或命令关键词。")
                             };
                             ui.label(egui::RichText::new(title).size(14.0).color(p.text_primary));
-                            ui.label(egui::RichText::new(detail).size(12.0).color(p.text_dim));
+                            ui.label(
+                                egui::RichText::new(detail)
+                                    .size(12.0)
+                                    .color(p.text_secondary),
+                            );
                         });
                         ui.add_space(18.0);
                     }
@@ -429,8 +577,8 @@ fn show_startup_items(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                                                     ui.add(
                                                         egui::Label::new(
                                                             egui::RichText::new(&item.command)
-                                                                .size(11.5)
-                                                                .color(p.text_dim),
+                                                                .size(12.0)
+                                                                .color(p.text_secondary),
                                                         )
                                                         .truncate(),
                                                     )
@@ -459,7 +607,7 @@ fn show_startup_items(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                                                                         if item.enabled && !locked {
                                                                             p.success
                                                                         } else {
-                                                                            p.text_dim
+                                                                            p.text_secondary
                                                                         },
                                                                     ),
                                                                 );

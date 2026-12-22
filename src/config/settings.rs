@@ -1,6 +1,6 @@
 use crate::ui::theme::UiTheme;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +14,32 @@ pub fn set_config_directory(path: PathBuf) -> Result<(), String> {
     CONFIG_DIRECTORY
         .set(path)
         .map_err(|_| "配置目录已经初始化".to_string())
+}
+
+/// Per-game overrides for session-scoped boost options. `None` inherits the
+/// global value from [`AppConfig`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GameProfile {
+    pub enable_high_perf_power: Option<bool>,
+    pub enable_game_mode: Option<bool>,
+    pub set_high_priority: Option<bool>,
+}
+
+impl GameProfile {
+    pub fn is_empty(&self) -> bool {
+        self.enable_high_perf_power.is_none()
+            && self.enable_game_mode.is_none()
+            && self.set_high_priority.is_none()
+    }
+}
+
+/// Session-scoped option overridden by a [`GameProfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileField {
+    HighPerfPower,
+    GameMode,
+    HighPriority,
 }
 
 /// Missing fields inherit conservative defaults, including older configurations.
@@ -36,6 +62,9 @@ pub struct AppConfig {
     /// value. Independent from the game preset that identifies the process.
     #[serde(default)]
     pub gpu_game_exe_path: Option<String>,
+    /// Session-scoped option overrides keyed by [`AppConfig::profile_key_for_game`].
+    #[serde(default)]
+    pub profiles: HashMap<String, GameProfile>,
 }
 
 impl Default for AppConfig {
@@ -75,6 +104,7 @@ impl Default for AppConfig {
             set_high_priority: false,
             ui_theme: UiTheme::default(),
             gpu_game_exe_path: None,
+            profiles: HashMap::new(),
         }
     }
 }
@@ -150,12 +180,112 @@ impl AppConfig {
             .map_err(|e| format!("无法保存配置（{}）：{}", path.display(), e))
     }
 
+    /// Select any executable without changing cleanup options or profiles.
+    pub fn select_game(&mut self, exe: &str) {
+        self.selected_game = Some(exe.to_string());
+    }
+
     /// Competitive presets never opt into process termination or memory
     /// trimming. The explicit priority preference is kept.
     pub fn select_competitive_game(&mut self, exe: &str) {
         self.selected_game = Some(exe.to_string());
         self.kill_background_processes = false;
         self.clean_memory = false;
+    }
+
+    /// Stable profile key for a selected game: the known preset id when the
+    /// value matches a preset executable, otherwise the normalized basename.
+    pub fn profile_key_for_game(game: &str) -> Option<String> {
+        let trimmed = game.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(preset) = crate::core::game_scanner::KNOWN_GAMES
+            .iter()
+            .find(|preset| preset.matches_exe(trimmed))
+        {
+            return Some(preset.id.to_string());
+        }
+        let normalized = crate::core::process_manager::normalize_exe_name(trimmed);
+        (!normalized.is_empty()).then_some(normalized)
+    }
+
+    pub fn active_profile_key(&self) -> Option<String> {
+        self.selected_game
+            .as_deref()
+            .and_then(Self::profile_key_for_game)
+    }
+
+    pub fn profile_for_selected(&self) -> Option<&GameProfile> {
+        let key = self.active_profile_key()?;
+        self.profiles.get(&key)
+    }
+
+    pub fn effective_high_perf_power(&self) -> bool {
+        self.profile_for_selected()
+            .and_then(|profile| profile.enable_high_perf_power)
+            .unwrap_or(self.enable_high_perf_power)
+    }
+
+    pub fn effective_game_mode(&self) -> bool {
+        self.profile_for_selected()
+            .and_then(|profile| profile.enable_game_mode)
+            .unwrap_or(self.enable_game_mode)
+    }
+
+    pub fn effective_high_priority(&self) -> bool {
+        self.profile_for_selected()
+            .and_then(|profile| profile.set_high_priority)
+            .unwrap_or(self.set_high_priority)
+    }
+
+    /// Global config with the selected game's overrides applied to the
+    /// session-scoped options.
+    pub fn effective_boost_config(&self) -> Self {
+        let mut config = self.clone();
+        config.enable_high_perf_power = self.effective_high_perf_power();
+        config.enable_game_mode = self.effective_game_mode();
+        config.set_high_priority = self.effective_high_priority();
+        config
+    }
+
+    pub fn has_custom_profile(&self, game: &str) -> bool {
+        Self::profile_key_for_game(game)
+            .and_then(|key| self.profiles.get(&key))
+            .is_some_and(|profile| !profile.is_empty())
+    }
+
+    /// Set or clear (`None`) one override for `game`, dropping empty entries.
+    pub fn set_profile_override(&mut self, game: &str, field: ProfileField, value: Option<bool>) {
+        let Some(key) = Self::profile_key_for_game(game) else {
+            return;
+        };
+        if let Some(value) = value {
+            let profile = self.profiles.entry(key).or_default();
+            match field {
+                ProfileField::HighPerfPower => profile.enable_high_perf_power = Some(value),
+                ProfileField::GameMode => profile.enable_game_mode = Some(value),
+                ProfileField::HighPriority => profile.set_high_priority = Some(value),
+            }
+        } else if let Some(profile) = self.profiles.get_mut(&key) {
+            match field {
+                ProfileField::HighPerfPower => profile.enable_high_perf_power = None,
+                ProfileField::GameMode => profile.enable_game_mode = None,
+                ProfileField::HighPriority => profile.set_high_priority = None,
+            }
+        }
+        self.prune_empty_profiles();
+    }
+
+    pub fn clear_profile(&mut self, game: &str) {
+        if let Some(key) = Self::profile_key_for_game(game) {
+            self.profiles.remove(&key);
+        }
+        self.prune_empty_profiles();
+    }
+
+    pub fn prune_empty_profiles(&mut self) {
+        self.profiles.retain(|_, profile| !profile.is_empty());
     }
 }
 
@@ -508,5 +638,194 @@ mod tests {
         assert_eq!(config.config_version, CONFIG_VERSION);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn profiles_default_empty_and_round_trip() {
+        let mut config = AppConfig::default();
+        assert!(config.profiles.is_empty());
+        config.selected_game = Some("VALORANT-Win64-Shipping.exe".to_string());
+        config.set_profile_override(
+            "VALORANT-Win64-Shipping.exe",
+            ProfileField::HighPriority,
+            Some(true),
+        );
+        config.set_profile_override("custom.exe", ProfileField::GameMode, Some(false));
+        let saved = toml::to_string_pretty(&config).unwrap();
+        let loaded: AppConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(loaded, config);
+        assert_eq!(loaded.profiles["valorant"].set_high_priority, Some(true));
+        assert_eq!(loaded.profiles["custom.exe"].enable_game_mode, Some(false));
+    }
+
+    #[test]
+    fn older_config_without_profiles_loads_with_safe_defaults() {
+        let parsed: AppConfig = toml::from_str("selected_game = 'crossfire.exe'").unwrap();
+        assert!(parsed.profiles.is_empty());
+
+        let directory = temp_directory("no-profiles");
+        let path = directory.join("config.toml");
+        std::fs::write(
+            &path,
+            "config_version = 2\nselected_game = 'crossfire.exe'\n",
+        )
+        .unwrap();
+        let loaded = AppConfig::load_from(&path).unwrap();
+        assert!(loaded.profiles.is_empty());
+        assert_eq!(loaded.selected_game.as_deref(), Some("crossfire.exe"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn v2_config_preserves_process_and_priority_options() {
+        let directory = temp_directory("v2-options");
+        let path = directory.join("config.toml");
+        std::fs::write(
+            &path,
+            "config_version = 2\nkill_background_processes = true\nset_high_priority = true\n",
+        )
+        .unwrap();
+        let loaded = AppConfig::load_from(&path).unwrap();
+        assert_eq!(loaded.config_version, 2);
+        assert!(loaded.kill_background_processes);
+        assert!(loaded.set_high_priority);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn profile_keys_use_preset_ids_and_normalized_basenames() {
+        assert_eq!(
+            AppConfig::profile_key_for_game("VALORANT-Win64-Shipping.exe").as_deref(),
+            Some("valorant")
+        );
+        assert_eq!(
+            AppConfig::profile_key_for_game(r"D:\Riot\League of Legends.exe").as_deref(),
+            Some("lol")
+        );
+        assert_eq!(
+            AppConfig::profile_key_for_game("crossfire_x64.exe").as_deref(),
+            Some("crossfire")
+        );
+        assert_eq!(
+            AppConfig::profile_key_for_game("NZMClient.exe").as_deref(),
+            Some("nzm")
+        );
+        assert_eq!(
+            AppConfig::profile_key_for_game("CS2.exe").as_deref(),
+            Some("cs2")
+        );
+        assert_eq!(
+            AppConfig::profile_key_for_game(r#" "E:\Games\My Game.EXE" "#).as_deref(),
+            Some("my game.exe")
+        );
+        assert_eq!(
+            AppConfig::profile_key_for_game("BareGame.exe").as_deref(),
+            Some("baregame.exe")
+        );
+        assert_eq!(AppConfig::profile_key_for_game("  "), None);
+        assert_eq!(AppConfig::profile_key_for_game("\"\""), None);
+    }
+
+    #[test]
+    fn effective_boost_config_applies_profile_overrides_without_mutating_globals() {
+        let mut config = AppConfig {
+            selected_game: Some("League of Legends.exe".to_string()),
+            enable_high_perf_power: true,
+            enable_game_mode: false,
+            set_high_priority: false,
+            ..Default::default()
+        };
+        assert_eq!(config.active_profile_key().as_deref(), Some("lol"));
+        assert!(config.profile_for_selected().is_none());
+        assert!(config.effective_high_perf_power());
+        assert!(!config.effective_game_mode());
+        assert!(!config.effective_high_priority());
+
+        config.set_profile_override(
+            "League of Legends.exe",
+            ProfileField::HighPerfPower,
+            Some(false),
+        );
+        config.set_profile_override(
+            "League of Legends.exe",
+            ProfileField::HighPriority,
+            Some(true),
+        );
+
+        let effective = config.effective_boost_config();
+        assert!(!effective.enable_high_perf_power);
+        assert!(!effective.enable_game_mode);
+        assert!(effective.set_high_priority);
+        assert!(effective.has_custom_profile("League of Legends.exe"));
+        assert!(!effective.has_custom_profile("VALORANT-Win64-Shipping.exe"));
+        assert!(config.enable_high_perf_power);
+        assert!(!config.set_high_priority);
+    }
+
+    #[test]
+    fn clearing_overrides_prunes_empty_profiles_and_keeps_other_games() {
+        let mut config = AppConfig::default();
+        config.set_profile_override("cs2.exe", ProfileField::GameMode, Some(true));
+        config.set_profile_override("cs2.exe", ProfileField::HighPriority, Some(true));
+        config.set_profile_override("crossfire.exe", ProfileField::HighPerfPower, Some(false));
+        assert_eq!(config.profiles.len(), 2);
+
+        config.set_profile_override("cs2.exe", ProfileField::GameMode, None);
+        assert!(config.profiles.contains_key("cs2"));
+        config.set_profile_override("cs2.exe", ProfileField::HighPriority, None);
+        assert!(!config.profiles.contains_key("cs2"));
+        assert!(config.profiles.contains_key("crossfire"));
+
+        config.clear_profile("crossfire.exe");
+        assert!(config.profiles.is_empty());
+    }
+
+    #[test]
+    fn select_game_preserves_cleanup_options_and_profiles() {
+        let mut config = AppConfig {
+            kill_background_processes: true,
+            clean_memory: true,
+            set_high_priority: true,
+            ..Default::default()
+        };
+        config.set_profile_override("custom.exe", ProfileField::GameMode, Some(false));
+        config.select_game(r"D:\Games\Custom Game.exe");
+        assert_eq!(
+            config.selected_game.as_deref(),
+            Some(r"D:\Games\Custom Game.exe")
+        );
+        assert!(config.kill_background_processes);
+        assert!(config.clean_memory);
+        assert!(config.set_high_priority);
+        assert_eq!(config.profiles.len(), 1);
+        assert!(config.has_custom_profile("custom.exe"));
+    }
+
+    #[test]
+    fn select_competitive_game_resets_cleanup_but_select_game_does_not() {
+        let mut config = AppConfig {
+            kill_background_processes: true,
+            clean_memory: true,
+            set_high_priority: false,
+            ..Default::default()
+        };
+        config.select_game("custom.exe");
+        assert!(config.kill_background_processes);
+        assert!(config.clean_memory);
+        config.select_competitive_game("crossfire.exe");
+        assert_eq!(config.selected_game.as_deref(), Some("crossfire.exe"));
+        assert!(!config.kill_background_processes);
+        assert!(!config.clean_memory);
+    }
+
+    #[test]
+    fn select_competitive_game_does_not_wipe_profiles() {
+        let mut config = AppConfig::default();
+        config.set_profile_override("crossfire.exe", ProfileField::GameMode, Some(false));
+        config.select_competitive_game("VALORANT-Win64-Shipping.exe");
+        assert_eq!(config.profiles.len(), 1);
+        assert!(!config.has_custom_profile("VALORANT-Win64-Shipping.exe"));
+        config.select_competitive_game("crossfire.exe");
+        assert!(config.has_custom_profile("crossfire.exe"));
     }
 }

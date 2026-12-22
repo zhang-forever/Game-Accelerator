@@ -50,9 +50,12 @@ pub struct GpuAdapterMemory {
 }
 
 #[cfg(any(windows, test))]
+type LuidKey = (u32, u32);
+
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct GpuInstanceKey {
-    luid_key: String,
+    luid: LuidKey,
     phys: u32,
     eng: u32,
 }
@@ -70,26 +73,19 @@ fn parse_hex_u32(token: &str) -> Option<u32> {
 }
 
 #[cfg(any(windows, test))]
-fn format_luid_key(first: u32, second: u32) -> String {
+fn format_luid_key(luid: LuidKey) -> String {
+    let (first, second) = luid;
     format!("{first:08x}-{second:08x}")
 }
 
 #[cfg(any(windows, test))]
-fn parse_luid_tokens(tokens: &[&str], luid_index: usize) -> Option<String> {
-    if luid_index + 2 >= tokens.len() {
-        return None;
-    }
-    let first = parse_hex_u32(tokens[luid_index + 1])?;
-    let second = parse_hex_u32(tokens[luid_index + 2])?;
-    Some(format_luid_key(first, second))
-}
-
-#[cfg(any(windows, test))]
-fn parse_luid_key_from_name(name: &str) -> Option<String> {
-    let tokens: Vec<&str> = name.split('_').collect();
-    for (index, token) in tokens.iter().enumerate() {
-        if *token == "luid" {
-            return parse_luid_tokens(&tokens, index);
+fn parse_luid_key_from_name(name: &str) -> Option<LuidKey> {
+    let mut tokens = name.split('_');
+    while let Some(token) = tokens.next() {
+        if token == "luid" {
+            let first = parse_hex_u32(tokens.next()?)?;
+            let second = parse_hex_u32(tokens.next()?)?;
+            return Some((first, second));
         }
     }
     None
@@ -97,32 +93,40 @@ fn parse_luid_key_from_name(name: &str) -> Option<String> {
 
 #[cfg(any(windows, test))]
 fn parse_gpu_instance_name(name: &str) -> Option<GpuInstanceKey> {
-    let tokens: Vec<&str> = name.split('_').collect();
-    let mut luid_key = None;
+    let mut tokens = name.split('_');
+    let mut luid = None;
     let mut phys = None;
     let mut eng = None;
 
-    let mut index = 0;
-    while index < tokens.len() {
-        match tokens[index] {
-            "luid" if index + 2 < tokens.len() => {
-                luid_key = Some(parse_luid_tokens(&tokens, index)?);
-                index += 3;
+    while let Some(token) = tokens.next() {
+        match token {
+            "luid" => {
+                let Some(first) = tokens.next() else {
+                    continue;
+                };
+                let Some(second) = tokens.next() else {
+                    continue;
+                };
+                luid = Some((parse_hex_u32(first)?, parse_hex_u32(second)?));
             }
-            "phys" if index + 1 < tokens.len() => {
-                phys = Some(tokens[index + 1].parse::<u32>().ok()?);
-                index += 2;
+            "phys" => {
+                let Some(value) = tokens.next() else {
+                    continue;
+                };
+                phys = Some(value.parse::<u32>().ok()?);
             }
-            "eng" if index + 1 < tokens.len() => {
-                eng = Some(tokens[index + 1].parse::<u32>().ok()?);
-                index += 2;
+            "eng" => {
+                let Some(value) = tokens.next() else {
+                    continue;
+                };
+                eng = Some(value.parse::<u32>().ok()?);
             }
-            _ => index += 1,
+            _ => {}
         }
     }
 
     Some(GpuInstanceKey {
-        luid_key: luid_key?,
+        luid: luid?,
         phys: phys?,
         eng: eng?,
     })
@@ -146,24 +150,28 @@ where
         *engine_totals.entry(key).or_insert(0.0) += contribution;
     }
 
-    let mut adapter_maxima: HashMap<String, f64> = HashMap::new();
+    let mut adapter_maxima: HashMap<LuidKey, f64> = HashMap::new();
     for (key, total) in engine_totals {
         let clamped = total.clamp(0.0, GPU_MAX_UTILIZATION);
-        let entry = adapter_maxima.entry(key.luid_key).or_insert(0.0);
+        let entry = adapter_maxima.entry(key.luid).or_insert(0.0);
         if clamped > *entry {
             *entry = clamped;
         }
     }
 
-    let mut usages: Vec<GpuAdapterUsage> = adapter_maxima
+    let mut usages: Vec<(LuidKey, f32)> = adapter_maxima
         .into_iter()
-        .map(|(luid_key, value)| GpuAdapterUsage {
-            luid_key,
-            usage_percent: value.clamp(0.0, GPU_MAX_UTILIZATION) as f32,
-        })
+        .map(|(luid, value)| (luid, value.clamp(0.0, GPU_MAX_UTILIZATION) as f32))
         .collect();
-    usages.sort_by(|left, right| left.luid_key.cmp(&right.luid_key));
+    // Fixed-width lowercase hex formatting preserves numeric LUID order.
+    usages.sort_unstable_by_key(|(luid, _)| *luid);
     usages
+        .into_iter()
+        .map(|(luid, usage_percent)| GpuAdapterUsage {
+            luid_key: format_luid_key(luid),
+            usage_percent,
+        })
+        .collect()
 }
 
 #[cfg(any(windows, test))]
@@ -171,28 +179,29 @@ fn aggregate_gpu_memory<'a, I>(samples: I) -> Vec<GpuAdapterMemory>
 where
     I: IntoIterator<Item = (&'a str, f64)>,
 {
-    let mut totals: HashMap<String, u64> = HashMap::new();
+    let mut totals: HashMap<LuidKey, u64> = HashMap::new();
     for (name, value) in samples {
         if !value.is_finite() || value < 0.0 {
             continue;
         }
-        let Some(luid_key) = parse_luid_key_from_name(name) else {
+        let Some(luid) = parse_luid_key_from_name(name) else {
             continue;
         };
         let bytes = value.round() as u64;
-        let total = totals.entry(luid_key).or_insert(0);
+        let total = totals.entry(luid).or_insert(0);
         *total = total.saturating_add(bytes);
     }
 
-    let mut memories: Vec<GpuAdapterMemory> = totals
+    let mut memories: Vec<(LuidKey, u64)> = totals.into_iter().collect();
+    // Fixed-width lowercase hex formatting preserves numeric LUID order.
+    memories.sort_unstable_by_key(|(luid, _)| *luid);
+    memories
         .into_iter()
-        .map(|(luid_key, dedicated_bytes)| GpuAdapterMemory {
-            luid_key,
+        .map(|(luid, dedicated_bytes)| GpuAdapterMemory {
+            luid_key: format_luid_key(luid),
             dedicated_bytes,
         })
-        .collect();
-    memories.sort_by(|left, right| left.luid_key.cmp(&right.luid_key));
-    memories
+        .collect()
 }
 
 #[cfg(any(windows, test))]
@@ -389,7 +398,7 @@ mod platform {
         Some(String::from_utf16_lossy(units))
     }
 
-    fn read_counter_instances(counter: isize) -> Option<Vec<(String, f64)>> {
+    fn read_counter_instances(counter: isize, buffer: &mut Vec<u64>) -> Option<Vec<(String, f64)>> {
         const MAX_QUERY_ATTEMPTS: u8 = 3;
         let item_size = size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
         if item_size == 0 || align_of::<PDH_FMT_COUNTERVALUE_ITEM_W>() > align_of::<u64>() {
@@ -433,12 +442,14 @@ mod platform {
                 return None;
             }
 
-            let mut buffer: Vec<u64> = vec![0; element_count];
+            if buffer.len() < element_count {
+                buffer.resize(element_count, 0);
+            }
             let mut returned_bytes = byte_size;
             let mut returned_items = item_count;
             // SAFETY: `buffer` is 8-byte aligned, at least `align_of::<PDH_FMT_COUNTERVALUE_ITEM_W>()`,
-            // and holds `capacity_bytes` writable bytes; PDH writes at most `capacity_items`
-            // formatted items into the buffer.
+            // and holds at least `capacity_bytes` writable bytes; PDH writes at most
+            // `capacity_items` formatted items into the buffer.
             let status = unsafe {
                 PdhGetFormattedCounterArrayW(
                     counter,
@@ -465,9 +476,9 @@ mod platform {
                 return Some(Vec::new());
             }
 
-            // SAFETY: `buffer` holds `capacity_items` slots of `PDH_FMT_COUNTERVALUE_ITEM_W`
-            // written by PDH, and `count` is bounded by `capacity_items` and the reported
-            // buffer size.
+            // SAFETY: `buffer` holds at least `capacity_items` slots of
+            // `PDH_FMT_COUNTERVALUE_ITEM_W` written by PDH, and `count` is bounded by
+            // `capacity_items` and the reported buffer size.
             let items = unsafe {
                 std::slice::from_raw_parts(
                     buffer.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
@@ -503,6 +514,7 @@ mod platform {
         query: isize,
         counter: isize,
         primed: bool,
+        buffer: Vec<u64>,
     }
 
     impl GpuUsageSampler {
@@ -514,7 +526,13 @@ mod platform {
                 query,
                 counter,
                 primed: false,
+                buffer: Vec::new(),
             })
+        }
+
+        /// Whether a successful collect has primed the rate counter.
+        pub fn is_primed(&self) -> bool {
+            self.primed
         }
 
         /// Collect one PDH sample. The first call primes the rate counter and
@@ -531,7 +549,7 @@ mod platform {
                 self.primed = true;
                 return None;
             }
-            let samples = read_counter_instances(self.counter)?;
+            let samples = read_counter_instances(self.counter, &mut self.buffer)?;
             Some(aggregate_gpu_utilization(
                 samples.iter().map(|(name, value)| (name.as_str(), *value)),
             ))
@@ -550,6 +568,7 @@ mod platform {
     pub struct GpuMemorySampler {
         query: isize,
         counter: isize,
+        buffer: Vec<u64>,
     }
 
     impl GpuMemorySampler {
@@ -557,7 +576,16 @@ mod platform {
         /// Returns None when PDH or the counter is unavailable.
         pub fn new() -> Option<Self> {
             let (query, counter) = open_query(GPU_ADAPTER_MEMORY_COUNTER_PATH)?;
-            Some(Self { query, counter })
+            Some(Self {
+                query,
+                counter,
+                buffer: Vec::new(),
+            })
+        }
+
+        /// Gauge counters are readable on the first sample and never prime.
+        pub fn is_primed(&self) -> bool {
+            true
         }
 
         /// Collect one gauge sample; sums dedicated bytes per adapter LUID
@@ -568,7 +596,7 @@ mod platform {
             if status != PDH_SUCCESS {
                 return None;
             }
-            let samples = read_counter_instances(self.counter)?;
+            let samples = read_counter_instances(self.counter, &mut self.buffer)?;
             Some(aggregate_gpu_memory(
                 samples.iter().map(|(name, value)| (name.as_str(), *value)),
             ))
@@ -587,6 +615,7 @@ mod platform {
     pub struct CpuPowerSampler {
         query: isize,
         counter: isize,
+        buffer: Vec<u64>,
     }
 
     impl CpuPowerSampler {
@@ -594,7 +623,16 @@ mod platform {
         /// Returns None when PDH or the counter is unavailable.
         pub fn new() -> Option<Self> {
             let (query, counter) = open_query(CPU_POWER_COUNTER_PATH)?;
-            Some(Self { query, counter })
+            Some(Self {
+                query,
+                counter,
+                buffer: Vec::new(),
+            })
+        }
+
+        /// Gauge counters are readable on the first sample and never prime.
+        pub fn is_primed(&self) -> bool {
+            true
         }
 
         /// Collect one gauge sample and return summed package power in watts.
@@ -604,7 +642,7 @@ mod platform {
             if status != PDH_SUCCESS {
                 return None;
             }
-            let samples = read_counter_instances(self.counter)?;
+            let samples = read_counter_instances(self.counter, &mut self.buffer)?;
             cpu_power_watts(&samples)
         }
     }
@@ -621,6 +659,7 @@ mod platform {
     pub struct ThermalZoneSampler {
         query: isize,
         counter: isize,
+        buffer: Vec<u64>,
     }
 
     impl ThermalZoneSampler {
@@ -628,7 +667,16 @@ mod platform {
         /// Returns None when PDH or the counter is unavailable.
         pub fn new() -> Option<Self> {
             let (query, counter) = open_query(THERMAL_ZONE_COUNTER_PATH)?;
-            Some(Self { query, counter })
+            Some(Self {
+                query,
+                counter,
+                buffer: Vec::new(),
+            })
+        }
+
+        /// Gauge counters are readable on the first sample and never prime.
+        pub fn is_primed(&self) -> bool {
+            true
         }
 
         /// Collect one gauge sample and return the hottest valid zone in Celsius.
@@ -638,7 +686,7 @@ mod platform {
             if status != PDH_SUCCESS {
                 return None;
             }
-            let samples = read_counter_instances(self.counter)?;
+            let samples = read_counter_instances(self.counter, &mut self.buffer)?;
             thermal_zone_celsius(&samples)
         }
     }
@@ -672,6 +720,11 @@ mod platform {
                 performance_counter,
                 primed: false,
             })
+        }
+
+        /// Whether a successful collect has primed the rate counters.
+        pub fn is_primed(&self) -> bool {
+            self.primed
         }
 
         /// Collect one sample. The first call primes the rate counters and returns
@@ -723,6 +776,11 @@ impl GpuUsageSampler {
         None
     }
 
+    /// Unsupported outside Windows; no sampler is ever constructed.
+    pub fn is_primed(&self) -> bool {
+        false
+    }
+
     /// Unsupported outside Windows; always returns None.
     pub fn sample(&mut self) -> Option<Vec<GpuAdapterUsage>> {
         None
@@ -737,6 +795,11 @@ impl GpuMemorySampler {
     /// Unsupported outside Windows; always returns None.
     pub fn new() -> Option<Self> {
         None
+    }
+
+    /// Unsupported outside Windows; no sampler is ever constructed.
+    pub fn is_primed(&self) -> bool {
+        false
     }
 
     /// Unsupported outside Windows; always returns None.
@@ -755,6 +818,11 @@ impl CpuPowerSampler {
         None
     }
 
+    /// Unsupported outside Windows; no sampler is ever constructed.
+    pub fn is_primed(&self) -> bool {
+        false
+    }
+
     /// Unsupported outside Windows; always returns None.
     pub fn sample(&mut self) -> Option<f32> {
         None
@@ -771,6 +839,11 @@ impl ThermalZoneSampler {
         None
     }
 
+    /// Unsupported outside Windows; no sampler is ever constructed.
+    pub fn is_primed(&self) -> bool {
+        false
+    }
+
     /// Unsupported outside Windows; always returns None.
     pub fn sample(&mut self) -> Option<f32> {
         None
@@ -785,6 +858,11 @@ impl CpuFrequencySampler {
     /// Unsupported outside Windows; always returns None.
     pub fn new() -> Option<Self> {
         None
+    }
+
+    /// Unsupported outside Windows; no sampler is ever constructed.
+    pub fn is_primed(&self) -> bool {
+        false
     }
 
     /// Unsupported outside Windows; always returns None.

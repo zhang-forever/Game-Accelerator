@@ -90,8 +90,33 @@ const LIBRARY_ROOTS: &[(&str, &str)] = &[
     (r"Program Files\Steam\steamapps\common", "Steam"),
     (r"SteamLibrary\steamapps\common", "Steam"),
     (r"Riot Games", "Riot"),
+    (r"Program Files\Epic Games", "Epic"),
+    (r"Program Files (x86)\Epic Games", "Epic"),
     (r"Epic Games", "Epic"),
+    (r"GOG Games", "GOG"),
+    (r"GOG Galaxy\Games", "GOG"),
+    (r"Program Files (x86)\GOG Galaxy\Games", "GOG"),
+    (r"Program Files\EA Games", "EA"),
+    (r"Program Files (x86)\Origin Games", "EA"),
+    (r"Program Files (x86)\EA Games", "EA"),
+    (
+        r"Program Files (x86)\Ubisoft\Ubisoft Game Launcher\games",
+        "Ubisoft",
+    ),
+    (
+        r"Program Files\Ubisoft\Ubisoft Game Launcher\games",
+        "Ubisoft",
+    ),
+    (r"Program Files (x86)\Battle.net", "Battle.net"),
+    (r"Program Files\Battle.net", "Battle.net"),
+    (r"XboxGames", "Xbox"),
+    (r"Program Files\HoYoPlay\games", "HoYoPlay"),
     (r"Games", "Local"),
+];
+
+const STEAM_CONFIG_ROOTS: &[&str] = &[
+    r"Program Files (x86)\Steam\steamapps\libraryfolders.vdf",
+    r"Program Files\Steam\steamapps\libraryfolders.vdf",
 ];
 
 const SKIPPED_FOLDERS: &[&str] = &[
@@ -143,15 +168,70 @@ const EXCLUDED_EXE_KEYWORDS: &[&str] = &[
     "vgtray",
 ];
 
-/// Scan the standard library roots on local drives `C:` through `Z:`.
+/// Scan the standard library roots on present local drives.
 /// Missing or unreadable drives and folders are skipped silently.
 pub fn scan_local_games() -> Vec<DetectedGame> {
     scan_roots(&standard_roots(), MAX_SCAN_DEPTH)
 }
 
+/// Enumerate drives that are present and safe to probe without blocking.
+///
+/// `GetLogicalDrives` lists only currently present drive letters, avoiding
+/// `Path::is_dir` probes on absent letters. Remote drives are skipped because
+/// metadata calls on mapped network shares can stall startup; removable local
+/// drives remain eligible for game libraries. On non-Windows systems the
+/// original `C:` through `Z:` range is returned.
+fn available_drive_letters() -> Vec<char> {
+    #[cfg(windows)]
+    {
+        // SAFETY: GetLogicalDrives takes no arguments and only returns a bitmask.
+        let mask = unsafe { win_drives::GetLogicalDrives() };
+        drive_letters_from_mask(mask)
+            .into_iter()
+            .filter(|letter| {
+                let root = [*letter as u16, b':' as u16, b'\\' as u16, 0];
+                // SAFETY: root is a NUL-terminated UTF-16 buffer valid for this call.
+                let drive_type = unsafe { win_drives::GetDriveTypeW(root.as_ptr()) };
+                is_local_drive_type(drive_type)
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        ('C'..='Z').collect()
+    }
+}
+
+#[cfg(windows)]
+mod win_drives {
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetLogicalDrives() -> u32;
+        pub fn GetDriveTypeW(root_path_name: *const u16) -> u32;
+    }
+}
+
+#[cfg(any(windows, test))]
+fn drive_letters_from_mask(mask: u32) -> Vec<char> {
+    ('C'..='Z')
+        .filter(|letter| {
+            let bit = *letter as u32 - 'A' as u32;
+            mask & (1_u32 << bit) != 0
+        })
+        .collect()
+}
+
+#[cfg(any(windows, test))]
+fn is_local_drive_type(drive_type: u32) -> bool {
+    const DRIVE_UNKNOWN: u32 = 0;
+    const DRIVE_NO_ROOT_DIR: u32 = 1;
+    const DRIVE_REMOTE: u32 = 4;
+    !matches!(drive_type, DRIVE_UNKNOWN | DRIVE_NO_ROOT_DIR | DRIVE_REMOTE)
+}
+
 fn standard_roots() -> Vec<(PathBuf, &'static str)> {
     let mut roots = Vec::new();
-    for letter in 'C'..='Z' {
+    for letter in available_drive_letters() {
         let drive = format!("{letter}:\\");
         let drive_path = Path::new(&drive);
         if !drive_path.is_dir() {
@@ -159,12 +239,46 @@ fn standard_roots() -> Vec<(PathBuf, &'static str)> {
         }
         for (relative, source) in LIBRARY_ROOTS {
             let path = drive_path.join(relative);
-            if path.is_dir() {
+            if path.is_dir() && !roots.iter().any(|(existing, _)| existing == &path) {
                 roots.push((path, *source));
+            }
+        }
+        for relative in STEAM_CONFIG_ROOTS {
+            let config_path = drive_path.join(relative);
+            let Ok(content) = std::fs::read_to_string(&config_path) else {
+                continue;
+            };
+            for library in parse_steam_library_paths(&content) {
+                let common = library.join("steamapps").join("common");
+                if common.is_dir() && !roots.iter().any(|(existing, _)| existing == &common) {
+                    roots.push((common, "Steam"));
+                }
             }
         }
     }
     roots
+}
+
+/// Extract library paths from a Steam `libraryfolders.vdf` file.
+fn parse_steam_library_paths(content: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("\"path\"") else {
+            continue;
+        };
+        let Some(value) = rest.trim().strip_prefix('"') else {
+            continue;
+        };
+        let Some(value) = value.strip_suffix('"') else {
+            continue;
+        };
+        let unescaped = value.replace("\\\\", "\\");
+        if !unescaped.trim().is_empty() {
+            paths.push(PathBuf::from(unescaped));
+        }
+    }
+    paths
 }
 
 fn scan_roots(roots: &[(PathBuf, &'static str)], max_depth: usize) -> Vec<DetectedGame> {
@@ -244,7 +358,7 @@ fn detect_in_folder(
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if !file_name.to_ascii_lowercase().ends_with(".exe")
+        if !ends_with_exe(file_name)
             || is_excluded_exe(file_name)
             || is_utility_directory(folder, path)
         {
@@ -308,7 +422,7 @@ fn collect_files(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<(Path
         } else if file_type.is_file() {
             let file_name = entry.file_name();
             let name = file_name.to_string_lossy();
-            if !name.to_ascii_lowercase().ends_with(".exe") {
+            if !ends_with_exe(&name) {
                 continue;
             }
             let Ok(metadata) = entry.metadata() else {
@@ -321,16 +435,37 @@ fn collect_files(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<(Path
     }
 }
 
+fn ends_with_exe(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe")
+}
+
+fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if haystack.is_ascii() {
+        haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+    } else {
+        haystack.to_lowercase().contains(needle)
+    }
+}
+
 fn is_skipped_folder(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    SKIPPED_FOLDERS.contains(&lower.as_str())
+    if name.is_ascii() {
+        SKIPPED_FOLDERS
+            .iter()
+            .any(|folder| name.eq_ignore_ascii_case(folder))
+    } else {
+        let lower = name.to_lowercase();
+        SKIPPED_FOLDERS.contains(&lower.as_str())
+    }
 }
 
 fn is_excluded_exe(file_name: &str) -> bool {
-    let lower = file_name.to_lowercase();
     EXCLUDED_EXE_KEYWORDS
         .iter()
-        .any(|keyword| lower.contains(keyword))
+        .any(|keyword| contains_case_insensitive(file_name, keyword))
 }
 
 fn is_utility_directory(folder: &Path, path: &Path) -> bool {
@@ -341,20 +476,21 @@ fn is_utility_directory(folder: &Path, path: &Path) -> bool {
         return false;
     };
     parent.components().any(|component| {
-        let name = component.as_os_str().to_string_lossy().to_lowercase();
+        let name = component.as_os_str().to_string_lossy();
         ["redist", "directx", "installer"]
             .iter()
-            .any(|segment| name.contains(segment))
+            .any(|segment| contains_case_insensitive(name.as_ref(), segment))
     })
 }
 
 /// Prefer the 64-bit CrossFire build over a legacy root executable.
 fn known_exe_priority(path: &Path, file_name: &str) -> u8 {
-    let lower = file_name.to_lowercase();
-    if lower == "crossfire_x64.exe" {
+    if file_name.eq_ignore_ascii_case("crossfire_x64.exe") {
         return 3;
     }
-    if lower == "crossfire.exe" && path.to_string_lossy().to_lowercase().contains(r"\x64\") {
+    if file_name.eq_ignore_ascii_case("crossfire.exe")
+        && contains_case_insensitive(&path.to_string_lossy(), r"\x64\")
+    {
         return 2;
     }
     1
@@ -455,6 +591,40 @@ mod tests {
     }
 
     #[test]
+    fn drive_mask_enumerates_only_present_letters_from_c_to_z() {
+        let mask = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4) | (1 << 25);
+        assert_eq!(drive_letters_from_mask(mask), vec!['C', 'E', 'Z']);
+        assert!(drive_letters_from_mask(0).is_empty());
+    }
+
+    #[test]
+    fn local_drive_filter_skips_unknown_no_root_and_remote() {
+        assert!(!is_local_drive_type(0));
+        assert!(!is_local_drive_type(1));
+        assert!(!is_local_drive_type(4));
+        assert!(is_local_drive_type(2));
+        assert!(is_local_drive_type(3));
+        assert!(is_local_drive_type(5));
+        assert!(is_local_drive_type(6));
+    }
+
+    #[test]
+    fn case_insensitive_helpers_preserve_matching() {
+        assert!(ends_with_exe("Game.EXE"));
+        assert!(!ends_with_exe("Game.exe.bak"));
+        assert!(contains_case_insensitive(
+            "ACE-Service64.exe",
+            "ace-service"
+        ));
+        assert!(!contains_case_insensitive(
+            "Space-Shooter.exe",
+            "ace-service"
+        ));
+        assert!(is_skipped_folder("SteamWorks Shared"));
+        assert!(!is_skipped_folder("Steam"));
+    }
+
+    #[test]
     fn crossfire_stub_is_skipped_for_x64_executable() {
         let temp = temp_root("crossfire");
         let root = temp.join("WeGameApps").join("rail_apps");
@@ -473,6 +643,71 @@ mod tests {
         assert!(games[0].is_competitive);
 
         std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn library_roots_cover_common_launchers_with_general_labels() {
+        let expected = [
+            (r"Program Files\Epic Games", "Epic"),
+            (r"Program Files (x86)\Epic Games", "Epic"),
+            (r"GOG Games", "GOG"),
+            (r"GOG Galaxy\Games", "GOG"),
+            (r"Program Files (x86)\GOG Galaxy\Games", "GOG"),
+            (r"Program Files\EA Games", "EA"),
+            (r"Program Files (x86)\Origin Games", "EA"),
+            (r"Program Files (x86)\EA Games", "EA"),
+            (
+                r"Program Files (x86)\Ubisoft\Ubisoft Game Launcher\games",
+                "Ubisoft",
+            ),
+            (
+                r"Program Files\Ubisoft\Ubisoft Game Launcher\games",
+                "Ubisoft",
+            ),
+            (r"Program Files (x86)\Battle.net", "Battle.net"),
+            (r"Program Files\Battle.net", "Battle.net"),
+            (r"XboxGames", "Xbox"),
+            (r"Program Files\HoYoPlay\games", "HoYoPlay"),
+        ];
+        for (relative, source) in expected {
+            assert!(
+                LIBRARY_ROOTS.contains(&(relative, source)),
+                "missing library root {relative} ({source})"
+            );
+        }
+        assert!(LIBRARY_ROOTS
+            .iter()
+            .all(|(relative, _)| *relative != r"Program Files"));
+    }
+
+    #[test]
+    fn steam_vdf_parser_extracts_escaped_library_paths() {
+        let content = r#"
+"libraryfolders"
+{
+	"0"
+	{
+		"path"		"C:\\Program Files (x86)\\Steam"
+		"label"		""
+	}
+	"1"
+	{
+		"path"		"D:\\SteamLibrary"
+	}
+	"2"
+	{
+		"label"		"ignored"
+	}
+}
+"#;
+        assert_eq!(
+            parse_steam_library_paths(content),
+            vec![
+                PathBuf::from(r"C:\Program Files (x86)\Steam"),
+                PathBuf::from(r"D:\SteamLibrary"),
+            ]
+        );
+        assert!(parse_steam_library_paths("").is_empty());
     }
 
     #[test]

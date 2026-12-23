@@ -264,18 +264,17 @@ impl CardFrame {
         let response = self.frame.show(ui, add_contents);
         let rect = response.response.rect;
         let p = self.palette;
-        let hovered = ui.is_enabled() && ui.rect_contains_pointer(rect);
-        let glow_id = response.response.id.with("card_glow");
-        let glow = ui.ctx().animate_bool_with_time(glow_id, hovered, 0.18);
+        let glow = if ui.ctx().input(|i| i.focused) && ui.is_rect_visible(rect) {
+            let hovered = ui.is_enabled() && ui.rect_contains_pointer(rect);
+            ui.ctx()
+                .animate_bool_with_time(response.response.id.with("card_glow"), hovered, 0.18)
+        } else {
+            0.0
+        };
         if glow > 0.01 {
-            let time = ui.ctx().input(|i| i.time) as f32;
-            let flow = if hovered {
-                Some((time * 0.55) % 1.0)
-            } else {
-                None
-            };
+            // Sweep once on transition. A stationary pointer needs no more frames.
+            let flow = (glow < 1.0).then_some(glow);
             paint_glow_border(ui.painter(), rect, 12.0, p.glow, glow, flow);
-            ui.ctx().request_repaint();
         } else if p.glass {
             // Thin top highlight reads as a glass edge.
             ui.painter().line_segment(
@@ -369,7 +368,9 @@ pub fn paint_backdrop(ctx: &egui::Context) {
         rgb(0x40, 0x30, 0x94),
         74.0,
     );
-    ctx.request_repaint_after(std::time::Duration::from_millis(200));
+    if ctx.input(|i| i.focused) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+    }
 }
 
 /// Radial gradient disc rendered as a triangle fan to avoid visible rings.
@@ -429,7 +430,7 @@ pub fn liquid_metal_badge(painter: &egui::Painter, rect: egui::Rect, rounding: f
         ));
     }
     paint_glow_border(painter, rect, rounding, p.glow, 0.65, None);
-    if p.glass {
+    if p.glass && painter.ctx().input(|i| i.focused) {
         painter
             .ctx()
             .request_repaint_after(std::time::Duration::from_millis(120));
@@ -504,14 +505,20 @@ impl egui::Widget for GlowButton {
         };
         let (rect, response) = ui.allocate_exact_size(size, sense);
         let id = response.id;
-        let hovered = enabled && response.hovered();
-        let pressed = enabled && response.is_pointer_button_down_on();
-        let hover = ui
-            .ctx()
-            .animate_bool_with_time(id.with("hover"), hovered, 0.14);
-        let press = ui
-            .ctx()
-            .animate_bool_with_time(id.with("press"), pressed, 0.07);
+        let animate = enabled && ui.is_rect_visible(rect) && ui.ctx().input(|i| i.focused);
+        let (hover, press) = if animate {
+            (
+                ui.ctx()
+                    .animate_bool_with_time(id.with("hover"), response.hovered(), 0.14),
+                ui.ctx().animate_bool_with_time(
+                    id.with("press"),
+                    response.is_pointer_button_down_on(),
+                    0.07,
+                ),
+            )
+        } else {
+            (0.0, 0.0)
+        };
         let draw_rect = rect.shrink(press * 1.2);
         let rounding = Rounding::same(8.0);
         let painter = ui.painter();
@@ -543,10 +550,13 @@ impl egui::Widget for GlowButton {
                 paint_glow_border(painter, draw_rect, 8.0, p.glow, hover * 0.7, None);
             }
         }
-        // Hover shimmer sweeping across the surface.
-        if hover > 0.01 && enabled {
-            let time = ui.ctx().input(|i| i.time) as f32;
-            let phase = ((time * 0.9) % 1.4) / 1.4;
+        let highlight = if self.primary {
+            p.accent_fg
+        } else {
+            p.text_primary
+        };
+        if hover > 0.01 && hover < 1.0 && response.hovered() {
+            let phase = hover;
             let x = egui::lerp(
                 draw_rect.left() - draw_rect.width() * 0.3
                     ..=draw_rect.right() + draw_rect.width() * 0.3,
@@ -561,10 +571,9 @@ impl egui::Widget for GlowButton {
                     egui::pos2(x + band * 0.5 + draw_rect.height() * 0.5, draw_rect.top()),
                     egui::pos2(x - band * 0.5 + draw_rect.height() * 0.5, draw_rect.top()),
                 ],
-                with_alpha(Color32::WHITE, (22.0 * hover) as u8),
+                with_alpha(highlight, (22.0 * hover) as u8),
                 Stroke::NONE,
             ));
-            ui.ctx().request_repaint();
         }
         // Ripple on click.
         let ripple_id = id.with(("ripple", &self.text));
@@ -577,7 +586,7 @@ impl egui::Widget for GlowButton {
             ui.ctx()
                 .data_mut(|data| data.insert_temp(ripple_id, (now, origin)));
         }
-        if enabled {
+        if animate {
             if let Some((started, origin)) = ui
                 .ctx()
                 .data(|data| data.get_temp::<(f64, egui::Vec2)>(ripple_id))
@@ -590,11 +599,7 @@ impl egui::Widget for GlowButton {
                     let radius = max_radius * ease_out_cubic(t);
                     let alpha = (70.0 * (1.0 - t)) as u8;
                     let clip = painter.with_clip_rect(draw_rect);
-                    clip.circle_filled(
-                        rect.min + origin,
-                        radius,
-                        with_alpha(Color32::WHITE, alpha),
-                    );
+                    clip.circle_filled(rect.min + origin, radius, with_alpha(highlight, alpha));
                     ui.ctx().request_repaint();
                 } else if elapsed >= RIPPLE_DURATION {
                     ui.ctx()
@@ -740,4 +745,67 @@ pub fn apply(ctx: &egui::Context, ui_theme: UiTheme) {
     style.spacing.interact_size.y = 34.0;
     style.spacing.window_margin = egui::Margin::same(20.0);
     ctx.set_style(style);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::widgets;
+    use std::time::Duration;
+
+    // Let egui finish its first-frame layout and hover transition before
+    // inspecting requests made by the controls in a steady frame.
+    fn settled_repaint_delay(theme: UiTheme, focused: bool, active: bool) -> Duration {
+        let ctx = egui::Context::default();
+        apply(&ctx, theme);
+        let mut delay = Duration::ZERO;
+        let mut hovered = false;
+        for frame in 0..20 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 480.0),
+                )),
+                time: Some(frame as f64 * 0.05),
+                focused,
+                events: if frame == 1 {
+                    vec![egui::Event::PointerMoved(egui::pos2(48.0, 48.0))]
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                paint_backdrop(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    card_frame(ui).show(ui, |ui| {
+                        hovered = ui.add(secondary_button(ui, "test")).hovered();
+                        widgets::activity_orb(ui, Color32::WHITE, active, 26.0);
+                        widgets::sparkline(ui, &[2.0, 5.0, 1.0].into(), Color32::WHITE, 24.0);
+                    });
+                });
+            });
+            delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        if focused {
+            assert!(hovered, "test pointer should still hover the button");
+        }
+        delay
+    }
+
+    #[test]
+    fn inactive_window_does_not_schedule_decorative_repaints() {
+        assert_eq!(
+            settled_repaint_delay(UiTheme::LiquidGlassDark, false, true),
+            Duration::MAX
+        );
+    }
+
+    #[test]
+    fn stationary_hover_and_chart_allow_the_window_to_idle() {
+        assert_eq!(
+            settled_repaint_delay(UiTheme::PureWhite, true, false),
+            Duration::MAX
+        );
+    }
 }

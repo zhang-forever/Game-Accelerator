@@ -1,35 +1,13 @@
-use crate::core::game_priority::{PriorityBoostReport, PriorityChange};
-use crate::core::process_manager::{
-    filetime_to_unix_seconds, is_protected_system_process, normalize_exe_name,
-};
+use crate::core::game_priority::{PriorityBoostReport, PriorityChange, ProcessIdentity};
+use crate::core::process_manager::normalize_exe_name;
 use crate::core::{BoostResult, BoostSession};
-use parking_lot::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
-type PriorityChannel = Arc<Mutex<Option<(u64, Result<PriorityBoostReport, String>)>>>;
-type GenerationCounter = Arc<AtomicU64>;
+type PriorityWorker = JoinHandle<Result<PriorityBoostReport, String>>;
 
 const FAILURE_BACKOFF: Duration = Duration::from_secs(2);
 const INSTANCE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
-
-/// Identity of a boosted game process as reported by `sysinfo`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ProcessIdentity {
-    pub(super) pid: u32,
-    pub(super) start_time: u64,
-}
-
-impl ProcessIdentity {
-    fn from_change(change: &PriorityChange) -> Self {
-        Self {
-            pid: change.pid,
-            start_time: filetime_to_unix_seconds(change.creation_time),
-        }
-    }
-}
 
 /// Inputs that decide whether the watcher may start another priority attempt.
 pub(super) struct WatchContext<'a> {
@@ -37,7 +15,7 @@ pub(super) struct WatchContext<'a> {
     pub session_active: bool,
     pub blocked: bool,
     pub game: Option<&'a str>,
-    pub game_running: bool,
+    pub game_running: &'a dyn Fn(&str) -> bool,
     pub now: Instant,
 }
 
@@ -52,13 +30,10 @@ pub(super) enum PriorityWatchEvent {
 /// Tracks the in-flight priority worker and re-arms when the game disappears
 /// or is replaced by a new process instance during the same session.
 pub(super) struct PriorityWatcher {
-    channel: PriorityChannel,
-    generation: u64,
-    shared_generation: GenerationCounter,
-    busy: bool,
+    worker: Option<PriorityWorker>,
+    obsolete: bool,
     started: bool,
     retry_after: Option<Instant>,
-    active_game: Option<String>,
     observed_game: Option<String>,
     observed_enabled: bool,
     boosted: Vec<ProcessIdentity>,
@@ -68,13 +43,10 @@ pub(super) struct PriorityWatcher {
 impl PriorityWatcher {
     pub fn new() -> Self {
         Self {
-            channel: Arc::new(Mutex::new(None)),
-            generation: 0,
-            shared_generation: Arc::new(AtomicU64::new(0)),
-            busy: false,
+            worker: None,
+            obsolete: false,
             started: false,
             retry_after: None,
-            active_game: None,
             observed_game: None,
             observed_enabled: false,
             boosted: Vec::new(),
@@ -83,7 +55,7 @@ impl PriorityWatcher {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.busy
+        self.worker.is_some()
     }
 
     #[cfg(test)]
@@ -97,18 +69,14 @@ impl PriorityWatcher {
         self.observed_enabled = false;
     }
 
-    /// Reset watcher bookkeeping and discard any result from an older attempt.
+    /// An obsolete worker may already have raised the priority. Keep owning
+    /// it until its changes are handed off to the session for rollback.
     fn invalidate(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        self.shared_generation
-            .store(self.generation, Ordering::SeqCst);
-        self.busy = false;
+        self.obsolete = self.is_busy();
         self.started = false;
         self.retry_after = None;
-        self.active_game = None;
         self.boosted.clear();
         self.last_instance_check = None;
-        *self.channel.lock() = None;
     }
 
     pub fn should_attempt(
@@ -118,7 +86,7 @@ impl PriorityWatcher {
         blocked: bool,
         now: Instant,
     ) -> bool {
-        !self.busy
+        !self.is_busy()
             && enabled
             && session_active
             && !blocked
@@ -133,45 +101,24 @@ impl PriorityWatcher {
         changes: &[PriorityChange],
         now: Instant,
     ) {
-        let active_game = game
-            .filter(|game| !game.trim().is_empty())
-            .map(str::to_string);
-        self.observed_game = normalized_target_game(active_game.as_deref());
+        self.observed_game = normalized_target_game(game);
         self.observed_enabled = true;
-        self.active_game = active_game;
         self.retry_after = None;
-        self.boosted = if changes.is_empty() {
-            self.active_game
-                .as_deref()
-                .map(snapshot_game_processes)
-                .unwrap_or_default()
-        } else {
-            changes.iter().map(ProcessIdentity::from_change).collect()
-        };
+        self.boosted = changes.iter().map(ProcessIdentity::from).collect();
         self.started = !self.boosted.is_empty();
         self.last_instance_check = Some(now);
     }
 
     pub fn watch(&mut self, request: WatchContext<'_>) -> bool {
-        self.watch_with(
-            request,
-            recorded_processes_alive,
-            |channel, game, generation, current_generation| {
-                std::thread::spawn(move || {
-                    let result = crate::core::game_priority::boost_game_priority(&game);
-                    let mut slot = channel.lock();
-                    if current_generation.load(Ordering::SeqCst) == generation {
-                        *slot = Some((generation, result));
-                    }
-                });
-            },
-        )
+        self.watch_with(request, recorded_processes_alive, |game| {
+            std::thread::spawn(move || crate::core::game_priority::boost_game_priority(&game))
+        })
     }
 
     fn watch_with<A, S>(&mut self, request: WatchContext<'_>, instances_alive: A, spawn: S) -> bool
     where
         A: FnOnce(&[ProcessIdentity]) -> bool,
-        S: FnOnce(PriorityChannel, String, u64, GenerationCounter),
+        S: FnOnce(String) -> PriorityWorker,
     {
         let normalized_game = normalized_target_game(request.game);
         if self.observed_game != normalized_game || self.observed_enabled != request.enabled {
@@ -190,22 +137,22 @@ impl PriorityWatcher {
         let Some(game) = request.game.filter(|game| !game.trim().is_empty()) else {
             return false;
         };
-        if !request.game_running {
+        // A live process only needs a PID check every two seconds. Avoid
+        // taking the monitor lock on the intervening animation frames.
+        if self.started
+            && self.last_instance_check.is_some_and(|last| {
+                request.now.saturating_duration_since(last) < INSTANCE_CHECK_INTERVAL
+            })
+        {
+            return false;
+        }
+        if !(request.game_running)(game) {
             self.started = false;
             self.boosted.clear();
             self.last_instance_check = None;
             return false;
         }
-        if self.started && self.boosted.is_empty() {
-            self.started = false;
-        }
         if self.started {
-            let check_due = self.last_instance_check.is_none_or(|last| {
-                request.now.saturating_duration_since(last) >= INSTANCE_CHECK_INTERVAL
-            });
-            if !check_due {
-                return false;
-            }
             self.last_instance_check = Some(request.now);
             if instances_alive(&self.boosted) {
                 return false;
@@ -215,24 +162,36 @@ impl PriorityWatcher {
         }
 
         self.started = true;
-        self.busy = true;
         self.retry_after = None;
-        self.active_game = Some(game.to_string());
         self.boosted.clear();
         self.last_instance_check = None;
-        spawn(
-            self.channel.clone(),
-            game.to_string(),
-            self.generation,
-            self.shared_generation.clone(),
-        );
+        self.worker = Some(spawn(game.to_string()));
+        self.obsolete = false;
         true
     }
 
     pub fn poll(&mut self, now: Instant) -> Option<PriorityWatchEvent> {
-        let (generation, result) = self.channel.lock().take()?;
-        if generation != self.generation {
+        if !self.worker.as_ref()?.is_finished() {
             return None;
+        }
+        self.finish_worker(now)
+    }
+
+    /// Only wait during shutdown. Normal frames poll for completion first.
+    pub fn finish_worker(&mut self, now: Instant) -> Option<PriorityWatchEvent> {
+        let result = self
+            .worker
+            .take()?
+            .join()
+            .unwrap_or_else(|_| Err("调整游戏优先级的后台任务异常终止".to_string()));
+        if self.obsolete {
+            self.obsolete = false;
+            // Carry over writes only. Never re-arm the old target or back off
+            // the new target on the strength of a stale result.
+            return result
+                .ok()
+                .filter(|report| !report.changes.is_empty())
+                .map(PriorityWatchEvent::Finished);
         }
         Some(self.complete_attempt(result, now))
     }
@@ -249,43 +208,27 @@ impl PriorityWatcher {
         result: Result<PriorityBoostReport, String>,
         now: Instant,
     ) -> PriorityWatchEvent {
-        self.busy = false;
         match result {
-            Ok(report) if report.changes.is_empty() => {
-                if report.matched == 0 && report.failures.is_empty() {
-                    self.rearm_after_failure(now);
-                    return PriorityWatchEvent::Rearmed;
-                }
-                if report.failures.is_empty() && report.matched > 0 {
-                    let identities = self
-                        .active_game
-                        .as_deref()
-                        .map(snapshot_game_processes)
-                        .unwrap_or_default();
-                    if !identities.is_empty() {
-                        self.started = true;
-                        self.retry_after = None;
-                        self.boosted = identities;
-                        self.last_instance_check = Some(now);
-                        return PriorityWatchEvent::Finished(report);
-                    }
-                }
-                self.rearm_after_failure(now);
-                PriorityWatchEvent::Finished(report)
-            }
             Ok(report) => {
+                if report.changes.is_empty()
+                    && (report.already_elevated.is_empty() || !report.failures.is_empty())
+                {
+                    self.rearm_after_failure(now);
+                    return if report.matched == 0 && report.failures.is_empty() {
+                        PriorityWatchEvent::Rearmed
+                    } else {
+                        PriorityWatchEvent::Finished(report)
+                    };
+                }
                 self.boosted = report
                     .changes
                     .iter()
-                    .map(ProcessIdentity::from_change)
+                    .map(ProcessIdentity::from)
+                    .chain(report.already_elevated.iter().copied())
                     .collect();
                 self.started = true;
                 self.last_instance_check = Some(now);
-                self.retry_after = if report.failures.is_empty() {
-                    None
-                } else {
-                    Some(now + FAILURE_BACKOFF)
-                };
+                self.retry_after = (!report.failures.is_empty()).then_some(now + FAILURE_BACKOFF);
                 PriorityWatchEvent::Finished(report)
             }
             Err(error) => {
@@ -308,24 +251,11 @@ pub(super) fn apply_event(
             if !report.changes.is_empty() || !report.failures.is_empty() {
                 outcome.record_priority_report(&report);
             }
-            let mut restore_failures = Vec::new();
             if !report.changes.is_empty() {
-                if let Some(session) = boost_session.as_mut() {
-                    session.add_priority_changes(report.changes);
-                } else {
-                    for change in &report.changes {
-                        if let Err(error) =
-                            crate::core::game_priority::restore_process_priority(change)
-                        {
-                            restore_failures.push(format!(
-                                "恢复游戏进程优先级（{}）：{error}",
-                                change.exe_name
-                            ));
-                        }
-                    }
-                }
+                boost_session
+                    .get_or_insert_with(BoostSession::default)
+                    .add_priority_changes(report.changes);
             }
-            outcome.errors.extend(restore_failures);
         }
         PriorityWatchEvent::Failed(error) => {
             boost_result
@@ -340,53 +270,14 @@ fn normalized_target_game(game: Option<&str>) -> Option<String> {
     game.map(normalize_exe_name).filter(|game| !game.is_empty())
 }
 
-fn target_game_matches(game: &str, process_name: &str) -> bool {
-    let normalized = normalize_exe_name(game);
-    if normalized.is_empty() {
-        return false;
-    }
-    match crate::core::game_scanner::KNOWN_GAMES
-        .iter()
-        .find(|preset| preset.matches_exe(game))
-    {
-        Some(preset) => preset.matches_exe(process_name),
-        None => normalize_exe_name(process_name) == normalized,
-    }
-}
-
-fn snapshot_game_processes(game: &str) -> Vec<ProcessIdentity> {
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, ProcessRefreshKind::new());
-    let current_pid = std::process::id();
-    sys.processes()
-        .iter()
-        .filter_map(|(pid, process)| {
-            let name = process.name().to_string_lossy();
-            (pid.as_u32() != current_pid
-                && !is_protected_system_process(&name)
-                && target_game_matches(game, &name))
-            .then(|| ProcessIdentity {
-                pid: pid.as_u32(),
-                start_time: process.start_time(),
-            })
-        })
-        .collect()
-}
-
+#[cfg(windows)]
 fn recorded_processes_alive(identities: &[ProcessIdentity]) -> bool {
-    if identities.is_empty() {
-        return true;
-    }
-    let pids: Vec<Pid> = identities
-        .iter()
-        .map(|identity| Pid::from_u32(identity.pid))
-        .collect();
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&pids), ProcessRefreshKind::new());
-    identities.iter().any(|identity| {
-        sys.process(Pid::from_u32(identity.pid))
-            .is_some_and(|process| process.start_time() == identity.start_time)
-    })
+    identities.iter().any(|identity| !identity.has_ended())
+}
+
+#[cfg(not(windows))]
+fn recorded_processes_alive(_: &[ProcessIdentity]) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -400,7 +291,7 @@ mod tests {
             session_active: true,
             blocked: false,
             game: Some(game),
-            game_running,
+            game_running: if game_running { &|_| true } else { &|_| false },
             now,
         }
     }
@@ -415,7 +306,22 @@ mod tests {
         }
     }
 
-    fn no_spawn(_: PriorityChannel, _: String, _: u64, _: GenerationCounter) {
+    fn fake_spawn(_: String) -> PriorityWorker {
+        std::thread::spawn(|| Ok(PriorityBoostReport::default()))
+    }
+
+    fn finish_fake(
+        watcher: &mut PriorityWatcher,
+        result: Result<PriorityBoostReport, String>,
+        now: Instant,
+    ) -> PriorityWatchEvent {
+        if let Some(worker) = watcher.worker.take() {
+            worker.join().unwrap().unwrap();
+        }
+        watcher.complete_attempt(result, now)
+    }
+
+    fn no_spawn(_: String) -> PriorityWorker {
         panic!("an unexpected attempt was started");
     }
 
@@ -423,17 +329,18 @@ mod tests {
     fn start_attempt_busy_gating_and_backoff_rearm() {
         let mut watcher = PriorityWatcher::new();
         let now = Instant::now();
-        assert!(watcher.watch_with(context("cs2.exe", true, now), |_| true, |_, _, _, _| {}));
+        assert!(watcher.watch_with(context("cs2.exe", true, now), |_| true, fake_spawn));
         assert!(watcher.is_busy());
         assert!(watcher.started);
         assert!(!watcher.should_attempt(true, true, false, now));
         assert!(!watcher.watch_with(
             context("cs2.exe", true, now),
             |_| true,
-            |_, _, _, _| panic!("a busy watcher must not start another attempt")
+            |_| panic!("a busy watcher must not start another attempt")
         ));
 
-        let event = watcher.complete_attempt(
+        let event = finish_fake(
+            &mut watcher,
             Ok(PriorityBoostReport {
                 matched: 0,
                 ..Default::default()
@@ -449,7 +356,7 @@ mod tests {
         assert!(watcher.watch_with(
             context("cs2.exe", true, now + FAILURE_BACKOFF),
             |_| true,
-            |_, _, _, _| {}
+            fake_spawn
         ));
         assert!(watcher.is_busy());
     }
@@ -458,8 +365,9 @@ mod tests {
     fn failed_attempt_without_changes_rearms_after_backoff() {
         let mut watcher = PriorityWatcher::new();
         let now = Instant::now();
-        assert!(watcher.watch_with(context("cs2.exe", true, now), |_| true, |_, _, _, _| {}));
-        let event = watcher.complete_attempt(
+        assert!(watcher.watch_with(context("cs2.exe", true, now), |_| true, fake_spawn));
+        let event = finish_fake(
+            &mut watcher,
             Ok(PriorityBoostReport {
                 matched: 1,
                 failures: vec!["denied".to_string()],
@@ -474,14 +382,17 @@ mod tests {
         assert_eq!(watcher.retry_after, Some(now + FAILURE_BACKOFF));
         assert_eq!(watcher.last_instance_check, None);
         assert!(!watcher.watch_with(
-            context("cs2.exe", true, now + Duration::from_secs(1)),
+            WatchContext {
+                game_running: &|_| panic!("backoff must skip locking monitor stats"),
+                ..context("cs2.exe", true, now + Duration::from_secs(1))
+            },
             |_| true,
             no_spawn,
         ));
         assert!(watcher.watch_with(
             context("cs2.exe", true, now + FAILURE_BACKOFF),
             |_| true,
-            |_, _, _, _| {},
+            fake_spawn,
         ));
         assert!(watcher.is_busy());
     }
@@ -490,8 +401,8 @@ mod tests {
     fn worker_error_rearms_after_backoff() {
         let mut watcher = PriorityWatcher::new();
         let now = Instant::now();
-        assert!(watcher.watch_with(context("cs2.exe", true, now), |_| true, |_, _, _, _| {}));
-        let event = watcher.complete_attempt(Err("worker failed".to_string()), now);
+        assert!(watcher.watch_with(context("cs2.exe", true, now), |_| true, fake_spawn));
+        let event = finish_fake(&mut watcher, Err("worker failed".to_string()), now);
         assert!(matches!(event, PriorityWatchEvent::Failed(_)));
         assert!(!watcher.is_busy());
         assert!(!watcher.started);
@@ -502,7 +413,7 @@ mod tests {
         assert!(watcher.watch_with(
             context("cs2.exe", true, now + FAILURE_BACKOFF),
             |_| true,
-            |_, _, _, _| {},
+            fake_spawn,
         ));
         assert!(watcher.is_busy());
     }
@@ -511,7 +422,7 @@ mod tests {
     fn partial_success_keeps_recorded_identities_and_retries_after_exit() {
         let mut watcher = PriorityWatcher::new();
         let now = Instant::now();
-        assert!(watcher.watch_with(context("cs2.exe", true, now), |_| true, |_, _, _, _| {}));
+        assert!(watcher.watch_with(context("cs2.exe", true, now), |_| true, fake_spawn));
         let creation_time = 133_000_000_000_000_000;
         let report = PriorityBoostReport {
             matched: 2,
@@ -519,14 +430,14 @@ mod tests {
             failures: vec!["cs2.exe (PID 43)：denied".to_string()],
             ..Default::default()
         };
-        let event = watcher.complete_attempt(Ok(report), now);
+        let event = finish_fake(&mut watcher, Ok(report), now);
         assert!(matches!(event, PriorityWatchEvent::Finished(_)));
         assert!(watcher.started);
         assert_eq!(
             watcher.boosted,
             [ProcessIdentity {
                 pid: 42,
-                start_time: filetime_to_unix_seconds(creation_time),
+                creation_time,
             }]
         );
         assert_eq!(watcher.retry_after, Some(now + FAILURE_BACKOFF));
@@ -548,7 +459,7 @@ mod tests {
                 assert_eq!(identities.len(), 1);
                 false
             },
-            |_, _, _, _| {},
+            fake_spawn,
         ));
         assert!(watcher.is_busy());
     }
@@ -557,13 +468,13 @@ mod tests {
     fn partial_success_without_failures_does_not_schedule_retry() {
         let mut watcher = PriorityWatcher::new();
         let now = Instant::now();
-        assert!(watcher.watch_with(context("cs2.exe", true, now), |_| true, |_, _, _, _| {}));
+        assert!(watcher.watch_with(context("cs2.exe", true, now), |_| true, fake_spawn));
         let report = PriorityBoostReport {
             matched: 1,
             changes: vec![change(42, 0)],
             ..Default::default()
         };
-        let event = watcher.complete_attempt(Ok(report), now);
+        let event = finish_fake(&mut watcher, Ok(report), now);
         assert!(matches!(event, PriorityWatchEvent::Finished(_)));
         assert!(watcher.started);
         assert_eq!(watcher.retry_after, None);
@@ -571,66 +482,104 @@ mod tests {
             watcher.boosted,
             [ProcessIdentity {
                 pid: 42,
-                start_time: 0,
+                creation_time: 0,
             }]
         );
     }
 
     #[test]
-    fn target_or_option_change_resets_state_and_ignores_stale_result() {
+    fn target_change_keeps_worker_until_rollback_is_owned_by_session() {
         let mut watcher = PriorityWatcher::new();
         let now = Instant::now();
-        assert!(watcher.watch_with(context("cs2.exe", true, now), |_| true, |_, _, _, _| {}));
-        let old_generation = watcher.generation;
-        let report = PriorityBoostReport {
+        let (send, receive) = std::sync::mpsc::channel();
+        assert!(watcher.watch_with(
+            context("cs2.exe", true, now),
+            |_| true,
+            |_| { std::thread::spawn(move || receive.recv().unwrap()) }
+        ));
+        assert!(!watcher.watch_with(context("valorant.exe", true, now), |_| true, no_spawn));
+        assert!(watcher.is_busy());
+        assert!(watcher.poll(now).is_none());
+        let old = change(7, 133_000_000_000_000_123);
+        send.send(Ok(PriorityBoostReport {
             matched: 1,
-            changes: vec![change(42, 0)],
+            changes: vec![old.clone()],
             ..Default::default()
-        };
-        watcher.complete_attempt(Ok(report), now);
-        watcher.retry_after = Some(now + FAILURE_BACKOFF);
-        assert!(watcher.started);
-        assert!(!watcher.boosted.is_empty());
+        }))
+        .unwrap();
 
-        assert!(!watcher.watch_with(context("valorant.exe", false, now), |_| true, no_spawn,));
+        let mut session = Some(BoostSession::default());
+        let event = watcher.finish_worker(now).unwrap();
+        apply_event(event, &mut session, &mut None);
+        assert_eq!(session.unwrap().priority_changes(), &[old]);
         assert!(!watcher.is_busy());
         assert!(!watcher.started);
         assert!(watcher.boosted.is_empty());
         assert_eq!(watcher.retry_after, None);
-        assert_eq!(watcher.last_instance_check, None);
-        assert_eq!(watcher.active_game, None);
-        assert_ne!(watcher.generation, old_generation);
+        assert!(watcher.watch_with(context("valorant.exe", true, now), |_| true, fake_spawn));
+    }
 
+    #[test]
+    fn disabling_after_worker_finishes_preserves_unpolled_change() {
+        let mut watcher = PriorityWatcher::new();
+        let now = Instant::now();
         assert!(watcher.watch_with(
-            context("valorant.exe", true, now),
+            context("cs2.exe", true, now),
             |_| true,
-            |_, _, _, _| {},
+            |_| {
+                std::thread::spawn(|| {
+                    Ok(PriorityBoostReport {
+                        matched: 1,
+                        changes: vec![change(42, 123)],
+                        ..Default::default()
+                    })
+                })
+            }
         ));
-        assert!(watcher.is_busy());
-        *watcher.channel.lock() = Some((
-            old_generation,
-            Ok(PriorityBoostReport {
-                matched: 1,
-                changes: vec![change(7, 0)],
-                ..Default::default()
-            }),
-        ));
+        while !watcher.worker.as_ref().unwrap().is_finished() {
+            std::thread::yield_now();
+        }
+        let mut disabled = context("cs2.exe", true, now);
+        disabled.enabled = false;
+        assert!(!watcher.watch_with(disabled, |_| panic!(), no_spawn));
+        let mut fallback = None;
+        apply_event(watcher.poll(now).unwrap(), &mut fallback, &mut None);
+        assert_eq!(fallback.unwrap().priority_changes(), &[change(42, 123)]);
+        assert!(!watcher.is_busy());
         assert!(watcher.poll(now).is_none());
-        assert!(watcher.is_busy());
-        assert!(watcher.boosted.is_empty());
+    }
+
+    #[test]
+    fn already_elevated_report_tracks_exact_worker_identity() {
+        let mut watcher = PriorityWatcher::new();
+        let now = Instant::now();
+        let identity = ProcessIdentity {
+            pid: 7,
+            creation_time: 133_000_000_000_000_001,
+        };
+        let report = PriorityBoostReport {
+            matched: 1,
+            already_elevated: vec![identity],
+            ..Default::default()
+        };
+        let event = finish_fake(&mut watcher, Ok(report), now);
+        assert!(matches!(event, PriorityWatchEvent::Finished(_)));
+        assert_eq!(watcher.boosted, [identity]);
+        assert!(watcher.started);
+        assert!(!watcher.is_busy());
     }
 
     #[test]
     fn option_toggle_resets_state_and_blocks_attempts_while_disabled() {
         let mut watcher = PriorityWatcher::new();
         let now = Instant::now();
-        assert!(watcher.watch_with(context("cs2.exe", true, now), |_| true, |_, _, _, _| {}));
+        assert!(watcher.watch_with(context("cs2.exe", true, now), |_| true, fake_spawn));
         let report = PriorityBoostReport {
             matched: 1,
             changes: vec![change(42, 0)],
             ..Default::default()
         };
-        watcher.complete_attempt(Ok(report), now);
+        finish_fake(&mut watcher, Ok(report), now);
         assert!(watcher.started);
         assert!(!watcher.boosted.is_empty());
 
@@ -643,7 +592,7 @@ mod tests {
         assert_eq!(watcher.last_instance_check, None);
         assert!(!watcher.is_busy());
 
-        assert!(watcher.watch_with(context("cs2.exe", true, now), |_| true, |_, _, _, _| {},));
+        assert!(watcher.watch_with(context("cs2.exe", true, now), |_| true, fake_spawn,));
         assert!(watcher.is_busy());
     }
 
@@ -651,19 +600,19 @@ mod tests {
     fn session_reset_clears_inflight_and_attempt_state() {
         let mut watcher = PriorityWatcher::new();
         let now = Instant::now();
-        assert!(watcher.watch_with(context("cs2.exe", true, now), |_| true, |_, _, _, _| {}));
+        assert!(watcher.watch_with(context("cs2.exe", true, now), |_| true, fake_spawn));
         let report = PriorityBoostReport {
             matched: 1,
             changes: vec![change(42, 0)],
             ..Default::default()
         };
-        let event = watcher.complete_attempt(Ok(report), now);
+        let event = finish_fake(&mut watcher, Ok(report), now);
         assert!(matches!(event, PriorityWatchEvent::Finished(_)));
         assert_eq!(
             watcher.boosted,
             [ProcessIdentity {
                 pid: 42,
-                start_time: 0
+                creation_time: 0
             }]
         );
 
@@ -672,36 +621,38 @@ mod tests {
         assert!(!watcher.started);
         assert_eq!(watcher.retry_after, None);
         assert!(watcher.boosted.is_empty());
-        assert_eq!(watcher.active_game, None);
         assert_eq!(watcher.last_instance_check, None);
-        assert!(watcher.channel.lock().is_none());
+        assert!(watcher.worker.is_none());
     }
 
     #[test]
     fn quick_relaunch_liveness_check_rearms_after_cooldown() {
         let mut watcher = PriorityWatcher::new();
         let now = Instant::now();
-        assert!(watcher.watch_with(context("cs2.exe", true, now), |_| true, |_, _, _, _| {}));
+        assert!(watcher.watch_with(context("cs2.exe", true, now), |_| true, fake_spawn));
         let creation_time = 133_000_000_000_000_000;
         let report = PriorityBoostReport {
             matched: 1,
             changes: vec![change(42, creation_time)],
             ..Default::default()
         };
-        let event = watcher.complete_attempt(Ok(report), now);
+        let event = finish_fake(&mut watcher, Ok(report), now);
         assert!(matches!(event, PriorityWatchEvent::Finished(_)));
-        let expected_start = filetime_to_unix_seconds(creation_time);
+        let expected_start = creation_time;
         assert_eq!(
             watcher.boosted,
             [ProcessIdentity {
                 pid: 42,
-                start_time: expected_start
+                creation_time: expected_start
             }]
         );
         assert_eq!(watcher.last_instance_check, Some(now));
 
         let during_cooldown = watcher.watch_with(
-            context("cs2.exe", true, now + Duration::from_secs(1)),
+            WatchContext {
+                game_running: &|_| panic!("cooldown must skip locking monitor stats"),
+                ..context("cs2.exe", true, now + Duration::from_secs(1))
+            },
             |_| panic!("cooldown must skip the liveness scan"),
             no_spawn,
         );
@@ -714,12 +665,12 @@ mod tests {
                     identities,
                     &[ProcessIdentity {
                         pid: 42,
-                        start_time: expected_start
+                        creation_time: expected_start
                     }]
                 );
                 false
             },
-            |_, _, _, _| {},
+            fake_spawn,
         );
         assert!(after_cooldown);
         assert!(watcher.is_busy());
@@ -731,13 +682,13 @@ mod tests {
     fn liveness_check_keeps_running_instance_started() {
         let mut watcher = PriorityWatcher::new();
         let now = Instant::now();
-        assert!(watcher.watch_with(context("cs2.exe", true, now), |_| true, |_, _, _, _| {}));
+        assert!(watcher.watch_with(context("cs2.exe", true, now), |_| true, fake_spawn));
         let report = PriorityBoostReport {
             matched: 1,
             changes: vec![change(42, 0)],
             ..Default::default()
         };
-        watcher.complete_attempt(Ok(report), now);
+        finish_fake(&mut watcher, Ok(report), now);
 
         let spawned = watcher.watch_with(
             context("cs2.exe", true, now + INSTANCE_CHECK_INTERVAL),
@@ -782,7 +733,7 @@ mod tests {
             changes: vec![change(7, 0)],
             ..Default::default()
         };
-        let event = watcher.complete_attempt(Ok(report), now);
+        let event = finish_fake(&mut watcher, Ok(report), now);
         apply_event(event, &mut session, &mut result);
         assert!(session.as_ref().unwrap().has_priority_changes());
         let result = result.expect("boost result created");
@@ -795,7 +746,8 @@ mod tests {
 
         let mut session = Some(BoostSession::default());
         let mut result = Some(BoostResult::default());
-        let event = watcher.complete_attempt(
+        let event = finish_fake(
+            &mut watcher,
             Ok(PriorityBoostReport {
                 matched: 1,
                 failures: vec!["denied".to_string()],
@@ -810,7 +762,7 @@ mod tests {
 
         let mut session = None;
         let mut result = None;
-        let event = watcher.complete_attempt(Err("worker failed".to_string()), now);
+        let event = finish_fake(&mut watcher, Err("worker failed".to_string()), now);
         apply_event(event, &mut session, &mut result);
         assert!(session.is_none());
         assert_eq!(result.unwrap().errors, ["游戏进程优先级：worker failed"]);
@@ -820,7 +772,8 @@ mod tests {
     fn boost_mark_uses_priority_change_identities_and_resets_backoff() {
         let mut watcher = PriorityWatcher::new();
         let now = Instant::now();
-        watcher.complete_attempt(
+        finish_fake(
+            &mut watcher,
             Ok(PriorityBoostReport {
                 matched: 0,
                 ..Default::default()
@@ -837,7 +790,7 @@ mod tests {
             watcher.boosted,
             [ProcessIdentity {
                 pid: 42,
-                start_time: filetime_to_unix_seconds(creation_time),
+                creation_time,
             }]
         );
         assert!(!watcher.is_busy());

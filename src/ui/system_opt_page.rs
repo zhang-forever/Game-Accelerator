@@ -75,7 +75,7 @@ fn show_system_settings(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
             }
             if !snap.flags_ready {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    widgets::activity_orb(ui, p.accent, true, 18.0);
                     ui.label(
                         egui::RichText::new("正在读取当前系统设置…")
                             .size(12.0)
@@ -90,7 +90,7 @@ fn show_system_settings(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
             }
             if app.action_busy {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    widgets::activity_orb(ui, p.accent, true, 18.0);
                     ui.label(
                         egui::RichText::new("正在应用设置，请稍候…")
                             .size(12.0)
@@ -370,12 +370,41 @@ fn row_separator(ui: &mut egui::Ui) {
     ui.add_space(14.0);
 }
 
+/// Reset together with the startup snapshot. Only a filter edit rebuilds indices.
+#[derive(Default)]
+pub struct StartupCache {
+    enabled_count: Option<usize>,
+    filter: Option<String>,
+    visible: Vec<usize>,
+}
+
+impl StartupCache {
+    fn visible_indices(&mut self, items: &[StartupItem], filter: &str) -> &[usize] {
+        if self.filter.as_deref() != Some(filter) {
+            let query = filter.to_lowercase();
+            self.visible.clear();
+            self.visible
+                .extend(items.iter().enumerate().filter_map(|(index, item)| {
+                    (query.is_empty()
+                        || item.name.to_lowercase().contains(&query)
+                        || item.command.to_lowercase().contains(&query))
+                    .then_some(index)
+                }));
+            self.filter = Some(filter.to_owned());
+        }
+        &self.visible
+    }
+}
+
 fn show_startup_items(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     let p = theme::current(ui.ctx());
     if !app.startup_initialized && !app.startup_refresh_busy {
         app.refresh_startup_items();
     }
-    let enabled_count = app.startup_items.iter().filter(|item| item.enabled).count();
+    let enabled_count = *app
+        .startup_cache
+        .enabled_count
+        .get_or_insert_with(|| app.startup_items.iter().filter(|item| item.enabled).count());
 
     theme::card_frame(ui).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -430,7 +459,7 @@ fn show_startup_items(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     }
     if app.startup_refresh_busy && !app.startup_initialized {
         ui.horizontal(|ui| {
-            ui.spinner();
+            widgets::activity_orb(ui, p.accent, true, 18.0);
             ui.label(
                 egui::RichText::new("正在读取开机启动项…")
                     .size(12.0)
@@ -440,222 +469,252 @@ fn show_startup_items(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
         ui.add_space(12.0);
     }
 
-    let filter = app.startup_filter.to_lowercase();
-    let visible: Vec<StartupItem> = app
-        .startup_items
-        .iter()
-        .filter(|item| {
-            filter.is_empty()
-                || item.name.to_lowercase().contains(&filter)
-                || item.command.to_lowercase().contains(&filter)
-        })
-        .cloned()
-        .collect();
+    let session_active = app.session_active();
+    let visible = app
+        .startup_cache
+        .visible_indices(&app.startup_items, &app.startup_filter);
     let busy_locked = app.action_busy
         || app.is_boosting
         || app.is_restoring
         || app.process_refresh_busy
-        || app.session_active()
+        || session_active
         || app.startup_refresh_busy;
-    let mut pending_toggle: Option<(StartupItem, bool)> = None;
-    let mut location_request: Option<std::path::PathBuf> = None;
+    let mut action = None;
 
-    egui::ScrollArea::vertical()
-        .id_salt("startup_items")
-        .auto_shrink([false, false])
+    theme::card_frame(ui)
+        .inner_margin(egui::Margin::same(12.0))
         .show(ui, |ui| {
-            theme::card_frame(ui)
-                .inner_margin(egui::Margin::same(12.0))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    if visible.is_empty() {
-                        ui.add_space(18.0);
-                        ui.vertical_centered(|ui| {
-                            let (title, detail) = if app.startup_refresh_busy {
-                                ("正在读取开机启动项…", "请稍候")
-                            } else if app.startup_items.is_empty() {
-                                ("未发现开机启动项", "暂无需要管理的开机启动项。")
-                            } else {
-                                ("没有匹配的启动项", "尝试其他名称或命令关键词。")
-                            };
-                            ui.label(egui::RichText::new(title).size(14.0).color(p.text_primary));
-                            ui.label(
-                                egui::RichText::new(detail)
-                                    .size(12.0)
-                                    .color(p.text_secondary),
-                            );
-                        });
-                        ui.add_space(18.0);
-                    }
-                    for (index, item) in visible.iter().enumerate() {
+            ui.set_width(ui.available_width());
+            if visible.is_empty() {
+                ui.add_space(18.0);
+                ui.vertical_centered(|ui| {
+                    let (title, detail) = if app.startup_refresh_busy {
+                        ("正在读取开机启动项…", "请稍候")
+                    } else if app.startup_items.is_empty() {
+                        ("未发现开机启动项", "暂无需要管理的开机启动项。")
+                    } else {
+                        ("没有匹配的启动项", "尝试其他名称或命令关键词。")
+                    };
+                    ui.label(egui::RichText::new(title).size(14.0).color(p.text_primary));
+                    ui.label(
+                        egui::RichText::new(detail)
+                            .size(12.0)
+                            .color(p.text_secondary),
+                    );
+                });
+                ui.add_space(18.0);
+                return;
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("startup_items")
+                .auto_shrink([false, false])
+                .show_rows(ui, STARTUP_ROW_HEIGHT, visible.len(), |ui, range| {
+                    for index in range {
+                        let item = &app.startup_items[visible[index]];
                         if index > 0 {
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(10.0);
+                            let start = ui.next_widget_position();
+                            ui.painter().hline(
+                                start.x..=start.x + ui.available_width(),
+                                start.y,
+                                egui::Stroke::new(1.0, p.divider),
+                            );
                         }
                         let needs_admin = item.scope == StartupScope::LocalMachine && !app.is_admin;
                         let locked = busy_locked || needs_admin;
                         let tooltip = if needs_admin {
                             "系统级启动项需要管理员权限，请先在右上角提权重启"
-                        } else if app.session_active() {
+                        } else if session_active {
                             "当前加速会话运行中，请先在「性能概览」停止并恢复后再修改。"
                         } else if busy_locked {
                             "当前有任务正在执行，请稍后再试。"
                         } else {
                             "切换后立即生效，不会删除原启动项。"
                         };
-                        ui.push_id(
-                            (item.scope as u8, item.registry_view_wow64, &item.name),
-                            |ui| {
-                                egui::Frame::none()
-                                    .inner_margin(egui::Margin::symmetric(4.0, 4.0))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            let controls_width = if item.exe_path.is_some() {
-                                                176.0
-                                            } else {
-                                                112.0
-                                            };
-                                            let text_width =
-                                                (ui.available_width() - controls_width).max(180.0);
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(text_width, 46.0),
-                                                egui::Layout::top_down(egui::Align::Min),
-                                                |ui| {
-                                                    ui.set_max_width(text_width);
-                                                    ui.spacing_mut().item_spacing.y = 3.0;
-                                                    ui.horizontal(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                                        let pill_width = 88.0;
-                                                        let name_width = (ui.available_width()
-                                                            - pill_width)
-                                                            .max(48.0);
-                                                        ui.allocate_ui_with_layout(
-                                                            egui::vec2(name_width, 20.0),
-                                                            egui::Layout::left_to_right(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                ui.set_max_width(name_width);
-                                                                ui.add(
-                                                                    egui::Label::new(
-                                                                        egui::RichText::new(
-                                                                            &item.name,
-                                                                        )
-                                                                        .size(13.0)
-                                                                        .strong()
-                                                                        .color(p.text_primary),
-                                                                    )
-                                                                    .truncate(),
-                                                                )
-                                                                .on_hover_text(&item.name);
-                                                            },
-                                                        );
-                                                        if item.scope == StartupScope::CurrentUser {
-                                                            widgets::pill_badge(
-                                                                ui,
-                                                                "当前用户",
-                                                                p.accent_text,
-                                                                p.accent_bg,
-                                                            );
-                                                        } else if item.registry_view_wow64 {
-                                                            widgets::pill_badge(
-                                                                ui,
-                                                                "系统 · 32 位",
-                                                                p.text_secondary,
-                                                                p.surface,
-                                                            );
-                                                        } else {
-                                                            widgets::pill_badge(
-                                                                ui,
-                                                                "系统",
-                                                                p.text_secondary,
-                                                                p.surface,
-                                                            );
-                                                        }
-                                                    });
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(&item.command)
-                                                                .size(12.0)
-                                                                .color(p.text_secondary),
-                                                        )
-                                                        .truncate(),
-                                                    )
-                                                    .on_hover_text(&item.command);
-                                                },
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                                    let toggled = ui
-                                                        .add_enabled_ui(!locked, |ui| {
-                                                            ui.horizontal(|ui| {
-                                                                ui.spacing_mut().item_spacing.x =
-                                                                    6.0;
-                                                                ui.label(
-                                                                    egui::RichText::new(
-                                                                        if item.enabled {
-                                                                            "已启用"
-                                                                        } else {
-                                                                            "已禁用"
-                                                                        },
-                                                                    )
-                                                                    .size(12.0)
-                                                                    .color(
-                                                                        if item.enabled && !locked {
-                                                                            p.success
-                                                                        } else {
-                                                                            p.text_secondary
-                                                                        },
-                                                                    ),
-                                                                );
-                                                                widgets::toggle_switch_response(
-                                                                    ui,
-                                                                    item.enabled,
-                                                                )
-                                                                .on_hover_text(tooltip)
-                                                                .on_disabled_hover_text(tooltip)
-                                                                .clicked()
-                                                            })
-                                                            .inner
-                                                        })
-                                                        .inner;
-                                                    if toggled && !locked {
-                                                        pending_toggle =
-                                                            Some((item.clone(), !item.enabled));
-                                                    }
-                                                    if let Some(path) = &item.exe_path {
-                                                        let button =
-                                                            theme::secondary_button(ui, "位置")
-                                                                .min_size(egui::vec2(64.0, 32.0));
-                                                        if ui
-                                                            .add(button)
-                                                            .on_hover_text(
-                                                                "在资源管理器中显示程序位置",
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            location_request = Some(path.clone());
-                                                        }
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    });
-                            },
-                        );
+                        let id = (item.scope as u8, item.registry_view_wow64, &item.name);
+                        if let Some(request) = ui
+                            .push_id(id, |ui| startup_row(ui, item, locked, tooltip))
+                            .inner
+                        {
+                            action = Some(request);
+                        }
                     }
                 });
         });
 
-    if let Some(path) = location_request {
-        app.open_process_location(&path);
+    match action {
+        Some(StartupAction::ShowLocation(path)) => app.open_process_location(&path),
+        Some(StartupAction::Toggle(item)) => {
+            app.start_action(ActionTarget::System, move || {
+                startup_manager::set_startup_enabled(&item, !item.enabled)
+            });
+        }
+        None => {}
     }
-    if let Some((item, enable)) = pending_toggle {
-        app.start_action(ActionTarget::System, move || {
-            startup_manager::set_startup_enabled(&item, enable)
+}
+
+enum StartupAction {
+    ShowLocation(std::path::PathBuf),
+    Toggle(StartupItem),
+}
+
+const STARTUP_CONTENT_HEIGHT: f32 = 46.0;
+const STARTUP_ROW_PADDING: f32 = 8.0;
+const STARTUP_ROW_HEIGHT: f32 = STARTUP_CONTENT_HEIGHT + 2.0 * STARTUP_ROW_PADDING;
+
+fn startup_row(
+    ui: &mut egui::Ui,
+    item: &StartupItem,
+    locked: bool,
+    tooltip: &str,
+) -> Option<StartupAction> {
+    let p = theme::current(ui.ctx());
+    let mut action = None;
+    egui::Frame::none()
+        .inner_margin(egui::Margin::symmetric(4.0, STARTUP_ROW_PADDING))
+        .show(ui, |ui| {
+            ui.set_min_height(STARTUP_CONTENT_HEIGHT);
+            ui.horizontal(|ui| {
+                let controls_width = if item.exe_path.is_some() {
+                    188.0
+                } else {
+                    116.0
+                };
+                let text_width = (ui.available_width() - controls_width).max(180.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(text_width, STARTUP_CONTENT_HEIGHT),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| startup_item_info(ui, item),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let toggled = ui
+                        .add_enabled_ui(!locked, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (label, color) = if item.enabled {
+                                    ("已启用", if locked { p.text_secondary } else { p.success })
+                                } else {
+                                    ("已禁用", p.text_secondary)
+                                };
+                                ui.label(egui::RichText::new(label).size(12.0).color(color));
+                                widgets::toggle_switch_response(ui, item.enabled)
+                                    .on_hover_text(tooltip)
+                                    .on_disabled_hover_text(tooltip)
+                                    .clicked()
+                            })
+                            .inner
+                        })
+                        .inner;
+                    if toggled && !locked {
+                        action = Some(StartupAction::Toggle(item.clone()));
+                    }
+                    if let Some(path) = &item.exe_path {
+                        let button =
+                            theme::secondary_button(ui, "位置").min_size(egui::vec2(64.0, 32.0));
+                        if ui
+                            .add(button)
+                            .on_hover_text("在资源管理器中显示程序位置")
+                            .clicked()
+                        {
+                            action = Some(StartupAction::ShowLocation(path.clone()));
+                        }
+                    }
+                });
+            });
         });
+    action
+}
+
+fn startup_item_info(ui: &mut egui::Ui, item: &StartupItem) {
+    let p = theme::current(ui.ctx());
+    // The default interactive row is taller than this two-line text area.
+    ui.spacing_mut().interact_size.y = 20.0;
+    ui.spacing_mut().item_spacing.y = 3.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let name_width = (ui.available_width() - 96.0).max(48.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(name_width, 20.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_max_width(name_width);
+                let name = egui::RichText::new(&item.name)
+                    .size(13.0)
+                    .strong()
+                    .color(p.text_primary);
+                ui.add(egui::Label::new(name).truncate())
+                    .on_hover_text(&item.name);
+            },
+        );
+        match item.scope {
+            StartupScope::CurrentUser => {
+                widgets::pill_badge(ui, "当前用户", p.accent_text, p.accent_bg)
+            }
+            StartupScope::LocalMachine if item.registry_view_wow64 => {
+                widgets::pill_badge(ui, "系统 · 32 位", p.text_secondary, p.surface)
+            }
+            StartupScope::LocalMachine => {
+                widgets::pill_badge(ui, "系统", p.text_secondary, p.surface)
+            }
+        }
+    });
+    let command = egui::RichText::new(&item.command)
+        .size(12.0)
+        .color(p.text_secondary);
+    ui.add(egui::Label::new(command).truncate())
+        .on_hover_text(&item.command);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_rows_keep_fixed_height_with_long_text_and_controls() {
+        let item = StartupItem {
+            name: "Startup ".repeat(60),
+            command: "cmd ".repeat(90),
+            scope: StartupScope::LocalMachine,
+            registry_view_wow64: true,
+            enabled: true,
+            exe_path: Some("app.exe".into()),
+        };
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, theme::UiTheme::PureWhite);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(526.0, 340.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let width = ui.available_width();
+                let rect = ui
+                    .push_id("row", |ui| startup_row(ui, &item, true, "locked"))
+                    .response
+                    .rect;
+                assert!((rect.height() - STARTUP_ROW_HEIGHT).abs() < 0.5, "{rect:?}");
+                assert!(rect.width() <= width + 0.5, "{rect:?}");
+            });
+        });
+    }
+
+    #[test]
+    fn startup_search_indexes_names_and_commands_across_filter_edits() {
+        let items = ["Editor", "Browser"].map(|name| StartupItem {
+            name: name.to_owned(),
+            command: format!("{name}.exe --launch"),
+            scope: StartupScope::CurrentUser,
+            registry_view_wow64: false,
+            enabled: true,
+            exe_path: None,
+        });
+        let mut cache = StartupCache::default();
+        assert_eq!(cache.visible_indices(&items, "BROWSER"), &[1]);
+        assert_eq!(cache.visible_indices(&items, "tor.exe"), &[0]);
+        assert!(cache.visible_indices(&items, "none").is_empty());
+        assert_eq!(cache.visible_indices(&items, ""), &[0, 1]);
     }
 }

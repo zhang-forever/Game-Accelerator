@@ -510,6 +510,56 @@ mod platform {
         None
     }
 
+    /// Both rates share a query so they describe the same physical I/O interval.
+    pub struct DiskSampler {
+        query: isize,
+        read: isize,
+        write: isize,
+        primed: bool,
+    }
+
+    impl DiskSampler {
+        pub fn new() -> Option<Self> {
+            let (query, read) = open_query(r"\PhysicalDisk(_Total)\Disk Read Bytes/sec")?;
+            // Take ownership before adding the second counter so Drop also
+            // releases the first counter on partial initialization failure.
+            let mut sampler = Self {
+                query,
+                read,
+                write: 0,
+                primed: false,
+            };
+            sampler.write = add_counter(query, r"\PhysicalDisk(_Total)\Disk Write Bytes/sec")?;
+            Some(sampler)
+        }
+
+        pub fn is_primed(&self) -> bool {
+            self.primed
+        }
+
+        pub fn sample(&mut self) -> Option<(f32, f32)> {
+            // SAFETY: the sampler owns the query and both counters until Drop.
+            if unsafe { PdhCollectQueryData(self.query) } != PDH_SUCCESS {
+                return None;
+            }
+            if !self.primed {
+                self.primed = true;
+                return None;
+            }
+            let read = read_counter_value(self.read)?;
+            let write = read_counter_value(self.write)?;
+            const MIB: f32 = 1024.0 * 1024.0;
+            (read >= 0.0 && write >= 0.0).then_some((read / MIB, write / MIB))
+        }
+    }
+
+    impl Drop for DiskSampler {
+        fn drop(&mut self) {
+            // SAFETY: each successful open_query gives us one owned query.
+            unsafe { PdhCloseQuery(self.query) };
+        }
+    }
+
     pub struct GpuUsageSampler {
         query: isize,
         counter: isize,
@@ -763,7 +813,8 @@ mod platform {
 
 #[cfg(windows)]
 pub use platform::{
-    CpuFrequencySampler, CpuPowerSampler, GpuMemorySampler, GpuUsageSampler, ThermalZoneSampler,
+    CpuFrequencySampler, CpuPowerSampler, DiskSampler, GpuMemorySampler, GpuUsageSampler,
+    ThermalZoneSampler,
 };
 
 #[cfg(not(windows))]

@@ -4,13 +4,14 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const PAGES: [(Page, &str); 6] = [
+const PAGES: [(Page, &str); 7] = [
     (Page::Dashboard, "dashboard"),
     (Page::Settings, "settings"),
     (Page::Gpu, "gpu"),
     (Page::SystemOpt, "system"),
     (Page::Process, "processes"),
     (Page::Process, "process-list"),
+    (Page::Process, "process-tree"),
 ];
 
 /// Capture the live renderer while the app filters all interactive input.
@@ -98,15 +99,11 @@ impl SmokeTest {
         Ok(None)
     }
 
-    pub fn process_list_view(&self) -> bool {
-        self.page_index == 5
-    }
-
     pub fn process_view(&self) -> ProcessView {
-        if self.process_list_view() {
-            ProcessView::List
-        } else {
-            ProcessView::Categories
+        match PAGES[self.page_index].1 {
+            "process-list" => ProcessView::List,
+            "process-tree" => ProcessView::Tree,
+            _ => ProcessView::Categories,
         }
     }
 

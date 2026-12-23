@@ -198,7 +198,7 @@ pub fn sparkline_with_min_scale(
         egui::vec2(ui.available_width(), height),
         egui::Sense::hover(),
     );
-    if rect.width() <= 4.0 {
+    if rect.width() <= 4.0 || !ui.is_rect_visible(rect) {
         return;
     }
     let painter = ui.painter();
@@ -252,8 +252,14 @@ pub fn sparkline_with_min_scale(
     if points.is_empty() {
         return;
     }
-    let time = ui.ctx().input(|i| i.time) as f32;
-    let pulse = ((time * 3.2).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+    // Reuse the dashboard refresh instead of running a timer for every chart.
+    let pulse = ui.ctx().input(|i| {
+        if i.focused {
+            (i.time as f32 * 3.2).sin() * 0.5 + 0.5
+        } else {
+            0.5
+        }
+    });
     let dot_color = color;
     if points.len() == 1 {
         let y = points[0].y;
@@ -274,32 +280,23 @@ pub fn sparkline_with_min_scale(
             egui::Stroke::new(1.8_f32, color),
         );
         paint_endpoint_dot(painter, egui::pos2(usable.right(), y), dot_color, pulse);
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(200));
         return;
     }
     let curve = smooth_curve(&points, usable);
-    // Gradient area fill built from per-segment quads.
-    let top_alpha = if p.is_dark { 36.0_f32 } else { 30.0 };
+    // Adjacent quads share the same top and bottom vertices.
+    let top = theme::with_alpha(color, if p.is_dark { 36 } else { 30 });
+    let bottom = theme::with_alpha(color, 0);
     let mut mesh = egui::Mesh::default();
-    for pair in curve.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        let top_a = mesh.vertices.len() as u32;
-        mesh.colored_vertex(a, theme::with_alpha(color, top_alpha as u8));
-        let top_b = mesh.vertices.len() as u32;
-        mesh.colored_vertex(b, theme::with_alpha(color, top_alpha as u8));
-        let bottom_a = mesh.vertices.len() as u32;
-        mesh.colored_vertex(
-            egui::pos2(a.x, usable.bottom()),
-            theme::with_alpha(color, 0),
-        );
-        let bottom_b = mesh.vertices.len() as u32;
-        mesh.colored_vertex(
-            egui::pos2(b.x, usable.bottom()),
-            theme::with_alpha(color, 0),
-        );
-        mesh.add_triangle(top_a, top_b, bottom_b);
-        mesh.add_triangle(top_a, bottom_b, bottom_a);
+    mesh.vertices.reserve(curve.len() * 2);
+    mesh.indices.reserve((curve.len() - 1) * 6);
+    for &point in &curve {
+        let index = mesh.vertices.len() as u32;
+        mesh.colored_vertex(point, top);
+        mesh.colored_vertex(egui::pos2(point.x, usable.bottom()), bottom);
+        if index > 0 {
+            mesh.add_triangle(index - 2, index, index + 1);
+            mesh.add_triangle(index - 2, index + 1, index - 1);
+        }
     }
     painter.add(egui::Shape::mesh(mesh));
     // Soft glow under the main stroke.
@@ -314,8 +311,6 @@ pub fn sparkline_with_min_scale(
     if let Some(last) = points.last().copied() {
         paint_endpoint_dot(painter, last, dot_color, pulse);
     }
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(200));
 }
 
 fn paint_endpoint_dot(
@@ -404,7 +399,9 @@ pub fn toggle_switch_response(ui: &mut egui::Ui, on: bool) -> egui::Response {
         state.velocity += force * h;
         state.value += state.velocity * h;
     }
-    if (state.value - target).abs() < 0.001 && state.velocity.abs() < 0.01 {
+    if !ui.ctx().input(|i| i.focused)
+        || ((state.value - target).abs() < 0.001 && state.velocity.abs() < 0.01)
+    {
         state.value = target;
         state.velocity = 0.0;
     } else {
@@ -522,6 +519,7 @@ pub fn activity_orb(ui: &mut egui::Ui, color: egui::Color32, active: bool, size:
     let painter = ui.painter();
     let center = rect.center();
     let radius = size * 0.28;
+    let active = active && ui.ctx().input(|i| i.focused) && ui.is_rect_visible(rect);
     let time = ui.ctx().input(|i| i.time) as f32;
     let pulse = if active {
         ((time * 2.4).sin() * 0.5 + 0.5).clamp(0.0, 1.0)

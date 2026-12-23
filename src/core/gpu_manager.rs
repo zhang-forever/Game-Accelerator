@@ -823,24 +823,32 @@ pub fn read_high_perf_gpu_paths() -> HashSet<String> {
     HashSet::new()
 }
 
-/// Read and classify the current graphics preference for `path`.
-pub fn read_game_gpu_preference(path: &str) -> Result<GpuPreferenceState, String> {
+/// Read a complete page snapshot through one registry handle.
+pub fn read_gpu_preferences(paths: &[String]) -> Vec<Result<GpuPreferenceState, String>> {
     #[cfg(windows)]
     {
-        let key_name = normalize_gpu_path(path);
-        if key_name.is_empty() {
-            return Err("游戏路径不能为空".to_string());
-        }
-        match read_reg_value_for_name(&key_name)? {
-            RegValueRead::Absent => Ok(GpuPreferenceState::WindowsDefault),
-            RegValueRead::String(value) => Ok(classify_gpu_preference(Some(&value))),
-            RegValueRead::UnsupportedType(_) => Ok(GpuPreferenceState::UnsupportedType),
-        }
+        let key = open_prefs_key_read();
+        paths
+            .iter()
+            .map(|path| {
+                let name = normalize_gpu_path(path);
+                if name.is_empty() {
+                    return Err("游戏路径不能为空".into());
+                }
+                let Some(key) = key.as_ref().map_err(Clone::clone)? else {
+                    return Ok(GpuPreferenceState::WindowsDefault);
+                };
+                match read_reg_value(key.0, &wide_string(&name))? {
+                    RegValueRead::Absent => Ok(GpuPreferenceState::WindowsDefault),
+                    RegValueRead::String(value) => Ok(classify_gpu_preference(Some(&value))),
+                    RegValueRead::UnsupportedType(_) => Ok(GpuPreferenceState::UnsupportedType),
+                }
+            })
+            .collect()
     }
     #[cfg(not(windows))]
     {
-        let _ = path;
-        Err("仅支持 Windows".to_string())
+        vec![Err("仅支持 Windows".into()); paths.len()]
     }
 }
 
@@ -889,36 +897,25 @@ pub fn restore_game_gpu_preference(path: &str) -> Result<String, String> {
     }
 }
 
-/// Paths and count covered by the most recent restorable batch write.
-pub fn last_gpu_batch_summary() -> Option<GpuBatchSummary> {
+/// Read both undo controls from the same on-disk generation.
+pub fn gpu_undo_snapshot() -> (HashSet<String>, Option<GpuBatchSummary>) {
     let store = gpu_preferences::load_store(&gpu_preferences::backup_path());
-    if store.batch_items.is_empty() {
-        return None;
-    }
-    let paths = store
-        .batch_items
-        .iter()
-        .map(|entry| {
-            if entry.source_path.trim().is_empty() {
-                entry.path.clone()
-            } else {
-                entry.source_path.clone()
-            }
-        })
-        .collect();
-    Some(GpuBatchSummary {
+    let paths = store.entries.into_iter().map(|entry| entry.path).collect();
+    let batch = (!store.batch_items.is_empty()).then(|| GpuBatchSummary {
         count: store.batch_items.len(),
-        paths,
-    })
-}
-
-/// Normalized paths that currently have a per-path undo record.
-pub fn gpu_preference_backup_paths() -> HashSet<String> {
-    gpu_preferences::load_store(&gpu_preferences::backup_path())
-        .entries
-        .into_iter()
-        .map(|entry| entry.path)
-        .collect()
+        paths: store
+            .batch_items
+            .into_iter()
+            .map(|entry| {
+                if entry.source_path.trim().is_empty() {
+                    entry.path
+                } else {
+                    entry.source_path
+                }
+            })
+            .collect(),
+    });
+    (paths, batch)
 }
 
 /// Restore every still-matching entry from the most recent batch write.

@@ -1,10 +1,27 @@
 #[cfg(windows)]
 use crate::core::process_manager::{
-    filetime_to_unix_seconds, is_protected_system_process, normalize_exe_name,
-    process_creation_time, process_image_name,
+    is_protected_system_process, normalize_exe_name, process_creation_time, process_image_name,
 };
+#[cfg(all(windows, test))]
+use sysinfo::Pid;
 #[cfg(windows)]
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+
+/// Both watcher and restore use the full 100 ns FILETIME on Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub creation_time: u64,
+}
+
+impl From<&PriorityChange> for ProcessIdentity {
+    fn from(change: &PriorityChange) -> Self {
+        Self {
+            pid: change.pid,
+            creation_time: change.creation_time,
+        }
+    }
+}
 
 /// Priority change captured before modifying a game process so the session can
 /// restore the original class.
@@ -21,8 +38,7 @@ pub struct PriorityChange {
 #[derive(Debug, Default)]
 pub struct PriorityBoostReport {
     pub matched: usize,
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub already_elevated: usize,
+    pub already_elevated: Vec<ProcessIdentity>,
     pub changes: Vec<PriorityChange>,
     pub failures: Vec<String>,
 }
@@ -124,7 +140,9 @@ fn raise_process_priority(pid: u32, expected_exe: &str, report: &mut PriorityBoo
             || current == HIGH_PRIORITY_CLASS
             || current == REALTIME_PRIORITY_CLASS
         {
-            report.already_elevated += 1;
+            report
+                .already_elevated
+                .push(ProcessIdentity { pid, creation_time });
             return Ok(());
         }
         let change = PriorityChange {
@@ -186,7 +204,7 @@ pub fn restore_process_priority(change: &PriorityChange) -> Result<(), String> {
         };
         if handle.is_null() {
             let error = std::io::Error::last_os_error();
-            return if process_gone(&error) || recorded_process_replaced(change) {
+            return if process_gone(&error) || ProcessIdentity::from(change).has_ended() {
                 Ok(())
             } else {
                 Err(format!("无法打开游戏进程：{error}"))
@@ -194,16 +212,7 @@ pub fn restore_process_priority(change: &PriorityChange) -> Result<(), String> {
         }
         let outcome = (|| -> Result<(), String> {
             // SAFETY: `handle` is an open process handle with query access.
-            let creation_time = match unsafe { process_creation_time(handle) } {
-                Ok(value) => value,
-                Err(error) => {
-                    return if recorded_process_replaced(change) {
-                        Ok(())
-                    } else {
-                        Err(error)
-                    };
-                }
-            };
+            let creation_time = unsafe { process_creation_time(handle) }?;
             if creation_time != change.creation_time {
                 return Ok(());
             }
@@ -242,11 +251,18 @@ pub fn restore_process_priority(change: &PriorityChange) -> Result<(), String> {
             }
             Ok(())
         })();
+        // Exit can race any query or write, including the final verification.
+        // Only a confirmed exit on this same handle releases a failed restore.
+        let exited = outcome.is_err() && unsafe { process_exited(handle) };
         // SAFETY: The handle was opened successfully above and is closed once here.
         unsafe {
             CloseHandle(handle);
         }
-        outcome
+        if exited {
+            Ok(())
+        } else {
+            outcome
+        }
     }
     #[cfg(not(windows))]
     {
@@ -262,19 +278,36 @@ fn priority_identity_matches(change: &PriorityChange, creation_time: u64, image:
     creation_time == change.creation_time && image == change.exe_name
 }
 
-/// When the recorded PID no longer exists or now belongs to a different
-/// creation time, the restore is already complete and can be released even
-/// if opening the current owner with write access would be denied.
+/// SAFETY: `handle` must be an open process handle with query access.
 #[cfg(windows)]
-fn recorded_process_replaced(change: &PriorityChange) -> bool {
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[Pid::from_u32(change.pid)]),
-        ProcessRefreshKind::new(),
-    );
-    match sys.process(Pid::from_u32(change.pid)) {
-        Some(process) => filetime_to_unix_seconds(change.creation_time) != process.start_time(),
-        None => true,
+unsafe fn process_exited(handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    use windows_sys::Win32::Foundation::STILL_ACTIVE;
+    use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+    let mut code = 0;
+    GetExitCodeProcess(handle, &mut code) != 0 && code != STILL_ACTIVE as u32
+}
+
+#[cfg(windows)]
+impl ProcessIdentity {
+    /// Access denial alone cannot prove that a recorded change can be dropped.
+    pub(crate) fn has_ended(&self) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: Query a single PID without requesting permission to modify it.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, self.pid) };
+        if handle.is_null() {
+            return std::io::Error::last_os_error().raw_os_error()
+                == Some(ERROR_INVALID_PARAMETER as i32);
+        }
+        // SAFETY: Both queries use the same open handle, closed exactly once.
+        unsafe {
+            let ended = process_exited(handle)
+                || process_creation_time(handle).is_ok_and(|time| time != self.creation_time);
+            CloseHandle(handle);
+            ended
+        }
     }
 }
 
@@ -404,6 +437,14 @@ mod tests {
         assert_eq!(priority_of(pid), GAME_PRIORITY_CLASS);
 
         let second_report = boost_game_priority(&exe_name).expect("second boost check");
+        let identity = ProcessIdentity::from(&change);
+        assert!(second_report.already_elevated.contains(&identity));
+        assert!(!identity.has_ended());
+        assert!(ProcessIdentity {
+            creation_time: identity.creation_time + 1,
+            ..identity
+        }
+        .has_ended());
         assert_eq!(
             second_report
                 .changes
@@ -433,5 +474,11 @@ mod tests {
         );
         restore_process_priority(&second_change).expect("real restore succeeds");
         assert_eq!(priority_of(pid), original_priority);
+
+        let child = guard.child.as_mut().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(identity.has_ended());
+        restore_process_priority(&second_change).expect("exited child needs no restore");
     }
 }

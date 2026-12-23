@@ -30,14 +30,31 @@ fn validate_selected_executable(path: &Path) -> Option<PathBuf> {
     Some(path.to_path_buf())
 }
 
-/// Open a modal native file dialog filtered to `.exe` files.
-///
-/// Returns the selected executable path, or `None` when the dialog is
-/// cancelled, fails, or the chosen path does not pass validation.
+/// A different application may have taken focus while the worker started.
 #[cfg(windows)]
-pub fn pick_executable() -> Option<PathBuf> {
+fn dialog_owner() -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+
+    // SAFETY: The HWND is borrowed and the PID output is valid for the call.
+    let mut process_id = 0;
+    let foreground = unsafe { GetForegroundWindow() };
+    if !foreground.is_null() {
+        unsafe { GetWindowThreadProcessId(foreground, &mut process_id) };
+        if process_id == std::process::id() {
+            return foreground;
+        }
+    }
+    std::ptr::null_mut()
+}
+
+/// Open a modal native file dialog on the picker worker. Ok(None) means cancel.
+#[cfg(windows)]
+pub fn pick_executable() -> Result<Option<PathBuf>, String> {
     use windows_sys::Win32::UI::Controls::Dialogs::{
-        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        CommDlgExtendedError, GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
 
     const FILE_BUFFER_LEN: usize = 4096;
@@ -47,7 +64,7 @@ pub fn pick_executable() -> Option<PathBuf> {
     let mut file_buffer = vec![0u16; FILE_BUFFER_LEN];
     let mut params = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: std::ptr::null_mut(),
+        hwndOwner: dialog_owner(),
         hInstance: std::ptr::null_mut(),
         lpstrFilter: filter.as_ptr(),
         lpstrCustomFilter: std::ptr::null_mut(),
@@ -76,18 +93,30 @@ pub fn pick_executable() -> Option<PathBuf> {
     // dialog writes at most `nMaxFile` UTF-16 units into `file_buffer`.
     let accepted = unsafe { GetOpenFileNameW(&mut params) };
     if accepted == 0 {
-        return None;
+        // SAFETY: Read the common-dialog error on the same thread immediately after failure.
+        let error = unsafe { CommDlgExtendedError() };
+        return if error == 0 {
+            Ok(None)
+        } else {
+            Err(format!("文件选择窗口打开失败（0x{error:X}）"))
+        };
     }
 
-    let length = file_buffer.iter().position(|&unit| unit == 0)?;
-    let path = PathBuf::from(String::from_utf16_lossy(&file_buffer[..length]));
+    let length = file_buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .ok_or("文件路径过长")?;
+    let path =
+        PathBuf::from(String::from_utf16(&file_buffer[..length]).map_err(|_| "文件路径编码无效")?);
     validate_selected_executable(&path)
+        .map(Some)
+        .ok_or_else(|| "请选择存在的 EXE 文件".to_owned())
 }
 
 /// Non-Windows builds do not provide a native Windows file picker.
 #[cfg(not(windows))]
-pub fn pick_executable() -> Option<PathBuf> {
-    None
+pub fn pick_executable() -> Result<Option<PathBuf>, String> {
+    Err("当前平台请手动输入游戏文件路径".to_owned())
 }
 
 #[cfg(test)]

@@ -94,46 +94,45 @@ fn main() {
 fn setup_chinese_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 
-    // Bundle HarmonyOS Sans SC for consistent, modern Chinese and Latin UI
-    // typography across machines. Keep Microsoft YaHei as a system fallback
-    // for rare glyphs missing from the bundled font.
-    fonts.font_data.insert(
-        "harmonyos_sans".to_owned(),
-        egui::FontData::from_static(include_bytes!(
-            "../assets/fonts/HarmonyOS_Sans_SC_Regular.ttf"
-        )),
-    );
-
-    let windows_dir = std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
-    let mut fallback_loaded = false;
-    for path in [
-        windows_dir.join("Fonts").join("msyh.ttc"),
-        std::path::PathBuf::from(r"C:\Windows\Fonts\msyh.ttc"),
-    ] {
-        if let Ok(data) = std::fs::read(path) {
-            fonts.font_data.insert(
-                "chinese_fallback".to_owned(),
-                egui::FontData::from_owned(data),
-            );
-            fallback_loaded = true;
-            break;
-        }
-    }
-
-    if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-        family.insert(0, "harmonyos_sans".to_owned());
-        if fallback_loaded {
-            family.insert(1, "chinese_fallback".to_owned());
-        }
-    }
-    if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-        family.push("harmonyos_sans".to_owned());
-        if fallback_loaded {
-            family.push("chinese_fallback".to_owned());
-        }
-    }
-
+    // Keep one uncompressed copy for egui, including when font definitions are cloned.
+    use std::io::Read;
+    static FONT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let data = FONT.get_or_init(|| {
+        let compressed = include_bytes!(concat!(env!("OUT_DIR"), "/harmony.ttf.z"));
+        let mut bytes = Vec::new();
+        flate2::read::ZlibDecoder::new(&compressed[..])
+            .read_to_end(&mut bytes)
+            .expect("Bundled font must be valid zlib data");
+        bytes
+    });
+    let name = "harmonyos_sans".to_owned();
+    fonts
+        .font_data
+        .insert(name.clone(), egui::FontData::from_static(data));
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, name.clone());
+    fonts
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default()
+        .push(name);
     ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+#[test]
+fn bundled_font_preserves_original_bytes() {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let compressed = include_bytes!(concat!(env!("OUT_DIR"), "/harmony.ttf.z"));
+    flate2::read::ZlibDecoder::new(&compressed[..])
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(
+        bytes.as_slice(),
+        &include_bytes!("../assets/fonts/HarmonyOS_Sans_SC_Regular.ttf")[..]
+    );
 }

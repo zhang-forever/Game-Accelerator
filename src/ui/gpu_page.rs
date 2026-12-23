@@ -5,19 +5,33 @@ use crate::monitor::SystemStats;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-const CACHE_TTL: Duration = Duration::from_millis(750);
+use std::sync::Arc;
 
-#[derive(Clone)]
+#[derive(Default)]
+pub struct GpuCache {
+    snapshot: Arc<GpuPageCache>,
+    worker: Option<std::thread::JoinHandle<GpuPageCache>>,
+    input: String,
+    changed_at: Option<Instant>,
+}
+
+#[derive(Default)]
 struct GpuPageCache {
-    key: String,
-    updated: Instant,
-    saw_busy: bool,
+    generation: u64,
+    updated: Option<Instant>,
     manual_path: String,
     detected_states: Vec<Result<GpuPreferenceState, String>>,
     manual_state: Option<Result<GpuPreferenceState, String>>,
-    manual_validation: Option<(String, Result<(), String>)>,
+    manual_validation: Option<Result<(), String>>,
     backup_paths: HashSet<String>,
     last_batch: Option<GpuBatchSummary>,
+    pending_paths: Vec<String>,
+}
+
+impl GpuCache {
+    pub(crate) fn ready(&self) -> bool {
+        self.snapshot.updated.is_some()
+    }
 }
 
 #[derive(Clone, Default)]
@@ -38,7 +52,7 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             if app.action_busy {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    widgets::activity_orb(ui, p.accent, true, 18.0);
                     ui.label(
                         egui::RichText::new("正在应用设置，请稍候…")
                             .size(12.0)
@@ -204,15 +218,15 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                         Some(game.clone())
                     };
                 }
-                let validation: Option<Result<(), String>> = if game.trim().is_empty() {
-                    None
+                let validation = if cache.manual_path == game {
+                    cache.manual_validation.as_ref()
                 } else {
-                    match cache.manual_validation.as_ref() {
-                        Some((cached, result)) if cached == &game => Some(result.clone()),
-                        _ => Some(gpu_manager::validate_game_exe_path(&game).map(|_| ())),
+                    if !game.trim().is_empty() {
+                        ui.label("正在检查路径…");
                     }
+                    None
                 };
-                if let Some(result) = &validation {
+                if let Some(result) = validation {
                     ui.add_space(4.0);
                     match result {
                         Ok(()) => {
@@ -312,75 +326,89 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     ui.data_mut(|data| data.insert_temp(dialog_id, dialogs));
 }
 
-fn page_cache(app: &GameAcceleratorApp, ctx: &egui::Context) -> GpuPageCache {
-    let cache_id = egui::Id::new("gpu_page_cache");
-    let key = cache_key(app);
-    let now = Instant::now();
-    if let Some(mut cache) = ctx.data(|data| data.get_temp::<GpuPageCache>(cache_id)) {
-        if app.action_busy {
-            if !cache.saw_busy {
-                cache.saw_busy = true;
-                ctx.data_mut(|data| data.insert_temp(cache_id, cache.clone()));
+fn page_cache(app: &mut GameAcceleratorApp, ctx: &egui::Context) -> Arc<GpuPageCache> {
+    let generation = app.game_scan_generation;
+    let input = app.config.gpu_game_exe_path.as_deref().unwrap_or_default();
+    let cache = &mut app.gpu_cache;
+    if cache.input != input {
+        cache.input = input.to_owned();
+        cache.changed_at = Some(Instant::now());
+    }
+    if cache
+        .worker
+        .as_ref()
+        .is_some_and(|worker| worker.is_finished())
+    {
+        match cache.worker.take().unwrap().join() {
+            Ok(snapshot) if snapshot.generation == generation && snapshot.manual_path == input => {
+                cache.snapshot = Arc::new(snapshot);
             }
-            return cache;
-        }
-        if !cache.saw_busy && cache.key == key && now.duration_since(cache.updated) < CACHE_TTL {
-            return cache;
+            Ok(_) => {}
+            Err(_) => app.gpu_status = Some("⚠ 读取显卡偏好的任务已中断".into()),
         }
     }
+    if cache.ready() && (app.game_scan_busy || cache.snapshot.generation != generation) {
+        cache.snapshot = Arc::default();
+    }
+    let snapshot = &cache.snapshot;
+    let fresh = snapshot.manual_path == input
+        && snapshot
+            .updated
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(15));
+    if !app.action_busy && !app.game_scan_busy && cache.worker.is_none() && !fresh {
+        let delay = Duration::from_millis(250);
+        if let Some(remaining) = cache
+            .changed_at
+            .and_then(|at| delay.checked_sub(at.elapsed()))
+        {
+            ctx.request_repaint_after(remaining);
+        } else {
+            let paths = app
+                .detected_games
+                .iter()
+                .map(|g| g.exe_path.display().to_string())
+                .collect();
+            let manual = input.to_owned();
+            let ctx = ctx.clone();
+            cache.worker = Some(std::thread::spawn(move || {
+                let snapshot = load_snapshot(generation, paths, manual);
+                ctx.request_repaint();
+                snapshot
+            }));
+        }
+    }
+    Arc::clone(snapshot)
+}
 
-    let manual_path = app.config.gpu_game_exe_path.clone().unwrap_or_default();
-    let detected_states = app
-        .detected_games
-        .iter()
-        .map(|game| gpu_manager::read_game_gpu_preference(&game.exe_path.to_string_lossy()))
+fn load_snapshot(generation: u64, mut paths: Vec<String>, manual_path: String) -> GpuPageCache {
+    let manual_validation = (!manual_path.trim().is_empty()).then(|| {
+        paths.push(manual_path.clone());
+        gpu_manager::validate_game_exe_path(&manual_path).map(|_| ())
+    });
+    let mut detected_states = gpu_manager::read_gpu_preferences(&paths);
+    let manual_state = if manual_validation.is_some() {
+        detected_states.pop()
+    } else {
+        None
+    };
+    let pending_paths = paths
+        .into_iter()
+        .zip(&detected_states)
+        .filter(|(_, state)| state.is_ok() && !is_high_perf_state(state))
+        .map(|(path, _)| path)
         .collect();
-    let manual_state = if manual_path.trim().is_empty() {
-        None
-    } else {
-        Some(gpu_manager::read_game_gpu_preference(&manual_path))
-    };
-    let manual_validation = if manual_path.trim().is_empty() {
-        None
-    } else {
-        Some((
-            manual_path.clone(),
-            gpu_manager::validate_game_exe_path(&manual_path).map(|_| ()),
-        ))
-    };
-    let cache = GpuPageCache {
-        key,
-        updated: now,
-        saw_busy: app.action_busy,
+    let (backup_paths, last_batch) = gpu_manager::gpu_undo_snapshot();
+    GpuPageCache {
+        generation,
+        updated: Some(Instant::now()),
         manual_path,
         detected_states,
         manual_state,
         manual_validation,
-        backup_paths: gpu_manager::gpu_preference_backup_paths(),
-        last_batch: gpu_manager::last_gpu_batch_summary(),
-    };
-    ctx.data_mut(|data| data.insert_temp(cache_id, cache.clone()));
-    cache
-}
-
-fn cache_key(app: &GameAcceleratorApp) -> String {
-    let mut key = String::new();
-    key.push_str(app.gpu_status.as_deref().unwrap_or(""));
-    key.push('\u{1f}');
-    key.push_str(app.config.gpu_game_exe_path.as_deref().unwrap_or(""));
-    key.push('\u{1f}');
-    let mut high_perf: Vec<&String> = app.high_perf_gpu_paths.iter().collect();
-    high_perf.sort();
-    for path in high_perf {
-        key.push_str(path);
-        key.push('\n');
+        backup_paths,
+        last_batch,
+        pending_paths,
     }
-    key.push('\u{1f}');
-    for game in &app.detected_games {
-        key.push_str(&game.exe_path.to_string_lossy());
-        key.push('\n');
-    }
-    key
 }
 
 fn is_busy(app: &GameAcceleratorApp) -> bool {
@@ -398,20 +426,8 @@ fn detected_games_card(
     dialogs: &mut GpuDialogs,
 ) {
     let p = theme::current(ui.ctx());
-    let busy = is_busy(app);
-    let pending_paths: Vec<String> = app
-        .detected_games
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| {
-            !cache
-                .detected_states
-                .get(*index)
-                .is_some_and(is_high_perf_state)
-        })
-        .map(|(_, game)| game.exe_path.display().to_string())
-        .collect();
-    let has_pending = !pending_paths.is_empty();
+    let busy = is_busy(app) || cache.updated.is_none();
+    let has_pending = !cache.pending_paths.is_empty();
 
     let mut rescan = false;
     let mut apply_one: Option<usize> = None;
@@ -419,7 +435,7 @@ fn detected_games_card(
 
     theme::card_frame(ui).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new("已扫描到的本机游戏（独立显卡首选项）")
                     .size(15.0)
@@ -431,6 +447,9 @@ fn detected_games_card(
                 &format!("{} 个", app.detected_games.len()),
                 p.accent_text,
             );
+            if ui.available_width() < 355.0 {
+                ui.end_row();
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let rescan_button =
                     theme::secondary_button(ui, "重新扫描").min_size(egui::vec2(84.0, 30.0));
@@ -448,7 +467,7 @@ fn detected_games_card(
                     .on_hover_text("为所有尚未设为高性能的游戏选择 Windows 高性能显卡")
                     .clicked()
                 {
-                    dialogs.apply_all_paths = Some(pending_paths.clone());
+                    dialogs.apply_all_paths = Some(cache.pending_paths.clone());
                 }
                 if let Some(summary) = &cache.last_batch {
                     let undo_button = theme::secondary_button(ui, "撤销上次批量")
@@ -467,13 +486,15 @@ fn detected_games_card(
 
         if app.game_scan_busy {
             ui.horizontal(|ui| {
-                ui.spinner();
+                widgets::activity_orb(ui, p.accent, true, 18.0);
                 ui.label(
                     egui::RichText::new("正在扫描本机游戏目录…")
                         .size(12.0)
                         .color(p.text_secondary),
                 );
             });
+        } else if cache.updated.is_none() {
+            ui.label("正在读取显卡偏好…");
         } else if app.detected_games.is_empty() {
             ui.label(
                 egui::RichText::new(

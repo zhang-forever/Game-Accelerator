@@ -353,7 +353,7 @@ fn copy_to_new_backup(path: &Path) -> Result<Option<PathBuf>, String> {
 /// Keep the previous config intact until the complete new file is flushed.
 /// A sibling temporary file keeps the replacement on the same filesystem;
 /// std::fs::rename replaces an existing file on both Windows and Unix.
-fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
+pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
     atomic_write_with(path, |file| file.write_all(content))
 }
 

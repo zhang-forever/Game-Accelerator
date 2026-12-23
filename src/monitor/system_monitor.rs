@@ -7,7 +7,12 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use sysinfo::{ProcessRefreshKind, System};
+#[cfg(any(not(windows), test))]
+use sysinfo::ProcessRefreshKind;
+use sysinfo::System;
+
+#[cfg(windows)]
+mod windows_activity;
 
 /// Number of samples retained for the dashboard sparklines.
 const HISTORY_LEN: usize = 60;
@@ -58,6 +63,8 @@ pub struct SystemStats {
     pub gpu_history: VecDeque<f32>,
     /// Rolling disk and network telemetry kept out of diagnostics reports.
     #[serde(skip)]
+    pub disk_available: bool,
+    #[serde(skip)]
     pub disk_read_mb_s: f32,
     #[serde(skip)]
     pub disk_write_mb_s: f32,
@@ -69,7 +76,7 @@ pub struct SystemStats {
     pub disk_history: VecDeque<f32>,
     #[serde(skip)]
     pub net_history: VecDeque<f32>,
-    /// Lowercased executable names sampled with the slower GPU refresh.
+    /// Lowercased executable names sampled with disk activity.
     #[serde(skip)]
     pub running_process_names: Arc<HashSet<String>>,
 }
@@ -104,8 +111,12 @@ impl MonitorControl {
             return;
         }
         self.reduced.store(reduced, Ordering::Relaxed);
-        self.schedule_epoch.fetch_add(1, Ordering::Relaxed);
-        self.wake.notify_all();
+        // Sleeping workers check the slower deadline when their normal timer
+        // expires. Only restoring a window should trigger an early sample.
+        if !reduced {
+            self.schedule_epoch.fetch_add(1, Ordering::Relaxed);
+            self.wake.notify_all();
+        }
     }
     pub fn is_reduced(&self) -> bool {
         self.reduced.load(Ordering::Relaxed)
@@ -116,6 +127,7 @@ impl MonitorControl {
     fn wait_until_epoch(
         &self,
         deadline: Instant,
+        reduced_deadline: Instant,
         refresh_on_request: bool,
         observed_epoch: &mut u64,
     ) -> bool {
@@ -125,13 +137,13 @@ impl MonitorControl {
                 return false;
             }
             let epoch = self.schedule_epoch.load(Ordering::Relaxed);
-            if epoch != *observed_epoch {
-                *observed_epoch = epoch;
-                return true;
-            }
+            let reduced = self.is_reduced();
+            let restored = epoch != *observed_epoch && !reduced;
+            *observed_epoch = epoch;
+            let deadline = if reduced { reduced_deadline } else { deadline };
             let refresh = refresh_on_request && self.refresh.swap(false, Ordering::Relaxed);
             let now = Instant::now();
-            if refresh || now >= deadline {
+            if restored || refresh || now >= deadline {
                 return true;
             }
             self.wake.wait_for(&mut guard, deadline - now);
@@ -140,12 +152,13 @@ impl MonitorControl {
 
     pub fn wait_until(&self, deadline: Instant, refresh_on_request: bool) -> bool {
         let mut observed_epoch = self.schedule_epoch.load(Ordering::Relaxed);
-        self.wait_until_epoch(deadline, refresh_on_request, &mut observed_epoch)
+        self.wait_until_epoch(deadline, deadline, refresh_on_request, &mut observed_epoch)
     }
 }
 
 const FAST_INTERVAL: Duration = Duration::from_millis(500);
 const FAST_REDUCED_INTERVAL: Duration = Duration::from_secs(2);
+const ADAPTER_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 const PROCESS_INTERVAL: Duration = Duration::from_secs(2);
 const PROCESS_REDUCED_INTERVAL: Duration = Duration::from_secs(5);
 const GPU_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
@@ -268,6 +281,7 @@ fn nvidia_query_due(last: Option<Instant>, failures: u8, now: Instant, reduced: 
 /// Sum disk usage only for processes present in the previous refresh. A newly
 /// seen process reports lifetime counters on its first refresh, so its first
 /// sample primes the baseline instead of being counted as an interval spike.
+#[cfg(any(not(windows), test))]
 fn sum_known_disk_deltas(
     samples: impl IntoIterator<Item = (sysinfo::Pid, u64, u64, u64)>,
     previous_pids: &mut HashSet<(sysinfo::Pid, u64)>,
@@ -301,24 +315,31 @@ fn run_worker(
 ) {
     let mut observed_epoch = control.schedule_epoch.load(Ordering::Relaxed);
     let mut deadline = Instant::now();
-    while control.wait_until_epoch(deadline, refresh_on_request, &mut observed_epoch) {
+    let mut reduced_deadline = deadline;
+    while control.wait_until_epoch(
+        deadline,
+        reduced_deadline,
+        refresh_on_request,
+        &mut observed_epoch,
+    ) {
         let started = Instant::now();
         let next = sample();
         if control.stopped.load(Ordering::Relaxed) {
             return;
         }
-        let mut published = stats.lock();
-        publish(Arc::make_mut(&mut published), next);
-        let interval = if control.is_reduced() {
-            reduced_interval
-        } else {
-            interval
-        };
-        deadline = started + interval;
+        publish(Arc::make_mut(&mut stats.lock()), next);
         // Skip missed periods instead of running a burst of catch-up queries.
-        if deadline <= Instant::now() {
-            deadline = Instant::now() + interval;
-        }
+        let finished = Instant::now();
+        let next_deadline = |period: Duration| {
+            let due = started + period;
+            if due <= finished {
+                finished + period
+            } else {
+                due
+            }
+        };
+        deadline = next_deadline(interval);
+        reduced_deadline = next_deadline(reduced_interval);
     }
 }
 
@@ -327,6 +348,20 @@ fn run_worker(
 /// remains bounded by command::run_hidden's timeout.
 pub fn run_monitor(stats: Arc<Mutex<Arc<SystemStats>>>, control: Arc<MonitorControl>) {
     std::thread::scope(|scope| {
+        #[cfg(windows)]
+        scope.spawn(|| {
+            let mut activity = windows_activity::ActivitySampler::new();
+            run_worker(
+                &stats,
+                &control,
+                PROCESS_INTERVAL,
+                PROCESS_REDUCED_INTERVAL,
+                false,
+                || activity.sample(control.is_reduced()),
+                publish_process_activity,
+            );
+        });
+        #[cfg(not(windows))]
         scope.spawn(|| {
             let mut sys = System::new();
             let mut last_disk = Instant::now();
@@ -369,6 +404,7 @@ pub fn run_monitor(stats: Arc<Mutex<Arc<SystemStats>>>, control: Arc<MonitorCont
                         (0.0, 0.0)
                     };
                     last_disk = now;
+                    let disk_available = disk_primed;
                     disk_primed = true;
                     SystemStats {
                         process_count: sys.processes().len(),
@@ -383,6 +419,7 @@ pub fn run_monitor(stats: Arc<Mutex<Arc<SystemStats>>>, control: Arc<MonitorCont
                             .filter(|name| !name.is_empty())
                             .collect::<HashSet<String>>()
                             .into(),
+                        disk_available,
                         disk_read_mb_s,
                         disk_write_mb_s,
                         ..Default::default()
@@ -574,7 +611,6 @@ pub fn run_monitor(stats: Arc<Mutex<Arc<SystemStats>>>, control: Arc<MonitorCont
         let mut networks = sysinfo::Networks::new_with_refreshed_list();
         let mut last_net = Instant::now();
         let mut last_adapter_refresh = Instant::now();
-        const ADAPTER_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
         let mut native = SystemStats::default();
         let mut cpu_frequency_sampler = counters::CpuFrequencySampler::new();
         let mut cpu_power_sampler = counters::CpuPowerSampler::new();
@@ -601,13 +637,14 @@ pub fn run_monitor(stats: Arc<Mutex<Arc<SystemStats>>>, control: Arc<MonitorCont
             || {
                 sys.refresh_memory();
                 sys.refresh_cpu_all();
-                // Adapters can appear after startup (VPN, USB tethering, Wi-Fi),
-                // so rescan the interface list periodically between counter reads.
+                // refresh_list also advances the counters. Refreshing twice
+                // would overwrite the interval delta with a near-zero reading.
                 if last_adapter_refresh.elapsed() >= ADAPTER_REFRESH_INTERVAL {
                     networks.refresh_list();
                     last_adapter_refresh = Instant::now();
+                } else {
+                    networks.refresh();
                 }
-                networks.refresh();
                 let now = Instant::now();
                 let elapsed = now.duration_since(last_net).as_secs_f32().max(0.1);
                 last_net = now;
@@ -749,12 +786,17 @@ fn publish_native(stats: &mut SystemStats, next: SystemStats) {
 fn publish_process_activity(stats: &mut SystemStats, next: SystemStats) {
     stats.process_count = next.process_count;
     stats.running_process_names = next.running_process_names;
+    stats.disk_available = next.disk_available;
     stats.disk_read_mb_s = next.disk_read_mb_s;
     stats.disk_write_mb_s = next.disk_write_mb_s;
-    push_history(
-        &mut stats.disk_history,
-        next.disk_read_mb_s + next.disk_write_mb_s,
-    );
+    if next.disk_available {
+        push_history(
+            &mut stats.disk_history,
+            next.disk_read_mb_s + next.disk_write_mb_s,
+        );
+    } else {
+        stats.disk_history.clear();
+    }
 }
 
 fn publish_gpu(stats: &mut SystemStats, next: SystemStats) {
@@ -920,6 +962,7 @@ pub fn collect_diagnostics() -> SystemStats {
     let mut sys = System::new();
     sys.refresh_cpu_all();
     sys.refresh_memory();
+    #[cfg(not(windows))]
     sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, ProcessRefreshKind::new());
     // Prime the PDH rate counters before the CPU baseline sleep so the single
     // diagnostic sample has a measurable interval.
@@ -950,7 +993,11 @@ pub fn collect_diagnostics() -> SystemStats {
     stats.cpu_temperature_c = thermal_sampler
         .as_mut()
         .and_then(counters::ThermalZoneSampler::sample);
-    stats.process_count = sys.processes().len();
+    #[cfg(windows)]
+    let process_count = windows_activity::process_snapshot().map_or(0, |(count, _)| count);
+    #[cfg(not(windows))]
+    let process_count = sys.processes().len();
+    stats.process_count = process_count;
     let adapters = gpu_adapters::enumerate_gpu_adapters();
     stats.hardware_gpus = hardware::enumerate_hardware_gpus();
     let primary_adapter = gpu_adapters::select_primary_adapter(&adapters);

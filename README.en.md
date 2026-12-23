@@ -171,7 +171,9 @@ Windows Game Mode and a high-performance power plan are enabled for a boost sess
 | Target game priority boost | When enabled by the user and the selected game is running at boost start or is detected (including a relaunch) during the session | Attempts to restore the original priority on stop or exit |
 | Manual changes on System Optimization or GPU Settings | When the user clicks a control | Remain applied, sometimes requiring a restart; excluded from session restoration |
 
-Normal stopping or closing runs session restoration. Forced termination, power loss, or a crash may prevent it from completing; check Windows power and Game Mode settings afterward. A high-performance power plan may increase power use, fan noise, and temperature, so choose according to your PC's workload.
+Normal stopping or closing runs session restoration. Before changing the power plan or Game Mode, the app saves the previous values. After a crash, reopen it with the same configuration directory and click “恢复电源与游戏模式”. Recovery skips values that no longer match what the boost applied. It cannot reopen closed programs, restore process priorities, or reconstruct values from older text-only markers. Check the results in Windows. A high-performance power plan may increase power use, fan noise, and temperature.
+
+On Windows, the dashboard reports total physical disk traffic. Per-process I/O on the Processes page may add up to a different value. Minimizing the window skips UI drawing while monitoring, priority tracking, and shutdown restoration continue. The full HarmonyOS Sans SC font ships compressed. Startup no longer loads a second copy of a Chinese font from the system.
 
 This tool manages local resources and Windows settings. FPS and online latency effects require measurements on the actual PC and game. The project has no game-vendor anti-cheat compatibility certification. Keep the defaults for the first trial of a game covered by a built-in competitive preset.
 

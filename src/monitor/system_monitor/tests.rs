@@ -358,6 +358,33 @@ fn disk_deltas_skip_first_sighting_of_new_processes() {
 }
 
 #[test]
+#[cfg(windows)]
+fn toolhelp_includes_the_current_executable_without_its_path() {
+    let (count, names) = windows_activity::process_snapshot().expect("complete process snapshot");
+    let executable = std::env::current_exe().unwrap();
+    let basename = executable
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_lowercase();
+    assert!(count >= names.len());
+    assert!(names.contains(&basename));
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "requires enabled Windows PhysicalDisk performance counters"]
+fn physical_disk_rates_are_primed_and_finite() {
+    let mut sampler = counters::DiskSampler::new().expect("PhysicalDisk read/write counters");
+    assert_eq!(sampler.sample(), None);
+    assert!(sampler.is_primed());
+    std::thread::sleep(Duration::from_secs(1));
+    let (read, write) = sampler.sample().expect("both disk counters valid");
+    assert!(read.is_finite() && read >= 0.0);
+    assert!(write.is_finite() && write >= 0.0);
+}
+
+#[test]
 fn minimal_disk_refresh_keeps_process_names() {
     let mut sys = System::new();
     sys.refresh_processes_specifics(
@@ -697,6 +724,7 @@ fn telemetry_histories_record_disk_and_network_rates() {
         &mut stats,
         SystemStats {
             process_count: 7,
+            disk_available: true,
             disk_read_mb_s: 2.5,
             disk_write_mb_s: 0.5,
             ..Default::default()
@@ -709,6 +737,7 @@ fn telemetry_histories_record_disk_and_network_rates() {
     publish_process_activity(
         &mut stats,
         SystemStats {
+            disk_available: true,
             disk_read_mb_s: 1.0,
             disk_write_mb_s: 0.0,
             ..Default::default()
@@ -737,6 +766,10 @@ fn telemetry_histories_record_disk_and_network_rates() {
     assert_eq!(stats.net_tx_kb_s, 24.0);
     assert_eq!(stats.net_history, VecDeque::from([64.0]));
     assert_eq!(stats.disk_history, VecDeque::from([3.0, 1.0]));
+    assert!(stats.disk_available);
+    publish_process_activity(&mut stats, SystemStats::default());
+    assert!(!stats.disk_available);
+    assert!(stats.disk_history.is_empty());
     assert!(is_loopback_interface("Loopback Pseudo-Interface 1"));
     assert!(is_loopback_interface("lo"));
     assert!(!is_loopback_interface("Ethernet"));
@@ -808,23 +841,25 @@ fn stop_wakes_idle_worker_and_refresh_is_consumed_once() {
 }
 
 #[test]
-fn set_reduced_same_value_does_not_bump_epoch() {
+fn only_restoring_the_window_bumps_the_wake_epoch() {
     let control = MonitorControl::default();
     assert!(!control.is_reduced());
     control.set_reduced(false);
     assert_eq!(control.schedule_epoch.load(Ordering::Relaxed), 0);
     control.set_reduced(true);
     assert!(control.is_reduced());
-    assert_eq!(control.schedule_epoch.load(Ordering::Relaxed), 1);
+    assert_eq!(control.schedule_epoch.load(Ordering::Relaxed), 0);
     control.set_reduced(true);
-    assert_eq!(control.schedule_epoch.load(Ordering::Relaxed), 1);
+    assert_eq!(control.schedule_epoch.load(Ordering::Relaxed), 0);
     control.set_reduced(false);
     assert!(!control.is_reduced());
-    assert_eq!(control.schedule_epoch.load(Ordering::Relaxed), 2);
+    assert_eq!(control.schedule_epoch.load(Ordering::Relaxed), 1);
+    control.set_reduced(false);
+    assert_eq!(control.schedule_epoch.load(Ordering::Relaxed), 1);
 }
 
 #[test]
-fn reduced_mode_wakes_sleeping_worker_and_applies_reduced_interval() {
+fn minimizing_defers_work_but_refresh_and_restore_still_wake_the_worker() {
     let stats = Mutex::new(Arc::new(SystemStats::default()));
     let control = MonitorControl::default();
     let (published_tx, published_rx) = mpsc::channel();
@@ -836,9 +871,9 @@ fn reduced_mode_wakes_sleeping_worker_and_applies_reduced_interval() {
             run_worker(
                 stats,
                 control,
-                Duration::from_secs(30),
                 Duration::from_millis(50),
-                false,
+                Duration::from_secs(30),
+                true,
                 SystemStats::default,
                 |stats, next| {
                     publish_flags(stats, next);
@@ -846,35 +881,24 @@ fn reduced_mode_wakes_sleeping_worker_and_applies_reduced_interval() {
                 },
             );
         });
-        // First sample runs immediately, then the worker sleeps for 30s.
+        // A minimize must postpone even the already scheduled 50 ms sample.
         published_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-
-        let to_reduced = Instant::now();
         control.set_reduced(true);
-        published_rx
-            .recv_timeout(Duration::from_millis(500))
-            .expect("reduced mode must wake a sleeping worker");
-        assert!(to_reduced.elapsed() < Duration::from_millis(500));
-
-        // Subsequent samples follow the reduced interval.
-        let reduced_at = Instant::now();
-        published_rx
-            .recv_timeout(Duration::from_millis(500))
-            .expect("reduced interval sample");
-        assert!(reduced_at.elapsed() >= Duration::from_millis(30));
-        assert!(reduced_at.elapsed() < Duration::from_millis(450));
-
-        let to_normal = Instant::now();
-        control.set_reduced(false);
-        published_rx
-            .recv_timeout(Duration::from_millis(500))
-            .expect("normal mode must wake a sleeping worker");
-        assert!(to_normal.elapsed() < Duration::from_millis(500));
-
-        // The worker sleeps for the normal 30s interval again.
         assert!(published_rx
             .recv_timeout(Duration::from_millis(150))
             .is_err());
+
+        control.request_refresh();
+        published_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("explicit requests still work when minimized");
+        control.set_reduced(false);
+        published_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("normal mode must wake a sleeping worker");
+        published_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("normal sampling interval should resume");
         control.stop();
     });
 }

@@ -9,6 +9,7 @@ const MAX_VALUE_DATA_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartupScope {
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     CurrentUser,
     LocalMachine,
 }

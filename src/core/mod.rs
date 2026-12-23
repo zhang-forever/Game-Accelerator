@@ -68,17 +68,58 @@ impl BoostResult {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct PowerChange {
     original: String,
     applied: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct GameModeChange {
     name: String,
     original: Option<RegistryValue>,
     applied: RegistryValue,
+}
+
+/// Persist only durable preferences. Never take a PID or registry path from disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Recovery {
+    power_plan: Option<PowerChange>,
+    game_mode: Vec<GameModeChange>,
+}
+
+impl Recovery {
+    pub fn into_session(self) -> Result<BoostSession, String> {
+        if let Some(power) = &self.power_plan {
+            if power.original.len() != 36
+                || power_manager::parse_power_guids(power.original.as_bytes()).is_empty()
+                || ![power_manager::HIGH_PERF_GUID, power_manager::ULTIMATE_GUID]
+                    .iter()
+                    .any(|guid| guid.eq_ignore_ascii_case(&power.applied))
+            {
+                return Err("上次会话的电源方案记录无效".into());
+            }
+        }
+        for (i, change) in self.game_mode.iter().enumerate() {
+            if !game_mode::GAME_MODE_VALUES.contains(&change.name.as_str())
+                || self.game_mode[..i]
+                    .iter()
+                    .any(|other| other.name == change.name)
+                || change.applied != RegistryValue::dword(1)
+                || change
+                    .original
+                    .as_ref()
+                    .is_some_and(|value| value.bytes.len() > 1024 * 1024)
+            {
+                return Err("上次会话的游戏模式记录无效".into());
+            }
+        }
+        Ok(BoostSession {
+            power_plan: self.power_plan,
+            game_mode: self.game_mode,
+            priorities: Vec::new(),
+        })
+    }
 }
 
 /// Only settings owned by this session are restored. No system operations run
@@ -91,6 +132,7 @@ pub struct BoostSession {
 }
 
 trait SessionBackend {
+    fn checkpoint(&mut self, recovery: Recovery) -> Result<(), String>;
     fn active_power(&mut self) -> Result<String, String>;
     fn performance_power(&mut self) -> Result<String, String>;
     fn set_power(&mut self, guid: &str) -> Result<(), String>;
@@ -100,9 +142,12 @@ trait SessionBackend {
     fn restore_priority(&mut self, change: &PriorityChange) -> Result<(), String>;
 }
 
-struct WindowsBackend;
+struct WindowsBackend<F>(F);
 
-impl SessionBackend for WindowsBackend {
+impl<F: FnMut(Recovery) -> Result<(), String>> SessionBackend for WindowsBackend<F> {
+    fn checkpoint(&mut self, recovery: Recovery) -> Result<(), String> {
+        (self.0)(recovery)
+    }
     fn active_power(&mut self) -> Result<String, String> {
         power_manager::get_active_power_plan_guid()
     }
@@ -127,6 +172,13 @@ impl SessionBackend for WindowsBackend {
 }
 
 impl BoostSession {
+    pub fn recovery(&self) -> Option<Recovery> {
+        (self.power_plan.is_some() || !self.game_mode.is_empty()).then(|| Recovery {
+            power_plan: self.power_plan.clone(),
+            game_mode: self.game_mode.clone(),
+        })
+    }
+
     pub fn has_changes(&self) -> bool {
         self.power_plan.is_some() || !self.game_mode.is_empty() || !self.priorities.is_empty()
     }
@@ -149,7 +201,7 @@ impl BoostSession {
     /// already back at their original value, and subsequent user changes are
     /// released from the session. Failed settings remain available for retry.
     pub fn restore(&mut self) -> Vec<String> {
-        self.restore_with(&mut WindowsBackend)
+        self.restore_with(&mut WindowsBackend(|_| Ok(())))
     }
 
     fn restore_with(&mut self, backend: &mut impl SessionBackend) -> Vec<String> {
@@ -230,8 +282,20 @@ impl BoostSession {
                 original,
                 applied: applied.clone(),
             });
-            backend.set_power(&applied)?;
-            if !backend.active_power()?.eq_ignore_ascii_case(&applied) {
+            if let Err(error) = backend.checkpoint(self.recovery().unwrap()) {
+                self.power_plan = None;
+                return Err(format!("无法保存恢复记录，已跳过：{error}"));
+            }
+            let written = backend.set_power(&applied);
+            let current = backend.active_power();
+            if current
+                .as_ref()
+                .is_ok_and(|guid| !guid.eq_ignore_ascii_case(&applied))
+            {
+                self.power_plan = None;
+            }
+            written?;
+            if !current?.eq_ignore_ascii_case(&applied) {
                 return Err("电源方案未匹配预期值".to_string());
             }
             result.power_plan_changed = true;
@@ -275,15 +339,29 @@ impl BoostSession {
                 original,
                 applied: applied.clone(),
             });
-            let operation = backend
-                .write_game_mode(&name, Some(&applied))
-                .and_then(|_| {
-                    if backend.read_game_mode(&name)?.as_ref() == Some(&applied) {
-                        Ok(())
-                    } else {
-                        Err("写入后游戏模式值不匹配".to_string())
-                    }
-                });
+            if let Err(error) = backend.checkpoint(self.recovery().unwrap()) {
+                self.game_mode.pop();
+                failed = true;
+                result
+                    .errors
+                    .push(format!("无法保存 {name} 的恢复记录，已跳过：{error}"));
+                continue;
+            }
+            let written = backend.write_game_mode(&name, Some(&applied));
+            let current = backend.read_game_mode(&name);
+            if current
+                .as_ref()
+                .is_ok_and(|value| value.as_ref() != Some(&applied))
+            {
+                self.game_mode.pop();
+            }
+            let operation = written.and_then(|_| {
+                if current?.as_ref() == Some(&applied) {
+                    Ok(())
+                } else {
+                    Err("写入后游戏模式值不匹配".to_string())
+                }
+            });
             match operation {
                 Ok(()) => changed = true,
                 Err(error) => {
@@ -308,8 +386,9 @@ impl BoostSession {
 pub fn run_boost(
     config: &crate::config::AppConfig,
     game_process: Option<&str>,
+    checkpoint: impl FnMut(Recovery) -> Result<(), String>,
 ) -> (BoostResult, BoostSession) {
-    run_boost_with(config, game_process, &mut WindowsBackend)
+    run_boost_with(config, game_process, &mut WindowsBackend(checkpoint))
 }
 
 fn run_boost_with(
@@ -398,6 +477,12 @@ mod tests {
     }
 
     impl SessionBackend for MockBackend {
+        fn checkpoint(&mut self, recovery: Recovery) -> Result<(), String> {
+            if self.read_failure.as_deref() == Some("ledger") {
+                return Err("ledger unavailable".into());
+            }
+            recovery.into_session().map(|_| ())
+        }
         fn active_power(&mut self) -> Result<String, String> {
             if self.power_failure {
                 Err("power unavailable".to_string())
@@ -573,6 +658,62 @@ mod tests {
     }
 
     #[test]
+    fn failed_journal_prevents_persistent_changes() {
+        let mut backend = MockBackend {
+            read_failure: Some("ledger".into()),
+            ..Default::default()
+        };
+        let mut session = BoostSession::default();
+        let mut result = BoostResult::default();
+        session.enable_power(&mut backend, &mut result);
+        session.enable_game_mode(&mut backend, &mut result);
+        assert!(!session.has_changes());
+        assert!(backend.writes.is_empty());
+        assert_eq!(result.errors.len(), 3);
+    }
+
+    #[test]
+    fn unsuccessful_write_without_change_leaves_no_rollback() {
+        let mut backend = MockBackend {
+            write_failure: Some("AutoGameModeEnabled".into()),
+            ..Default::default()
+        };
+        backend
+            .values
+            .insert("AllowAutoGameMode".into(), RegistryValue::dword(1));
+        let mut session = BoostSession::default();
+        let mut result = BoostResult::default();
+        session.enable_game_mode(&mut backend, &mut result);
+        assert!(!session.has_changes());
+        assert_eq!(result.errors.len(), 1);
+    }
+
+    #[test]
+    fn disk_recovery_is_scoped_and_preserves_later_changes() {
+        let mut backend = MockBackend::default();
+        let mut session = BoostSession::default();
+        session.enable_power(&mut backend, &mut BoostResult::default());
+        session.enable_game_mode(&mut backend, &mut BoostResult::default());
+        let marker = crate::session_ledger::ActiveMarker {
+            recovery: session.recovery(),
+            ..Default::default()
+        };
+        let saved = toml::to_string(&marker).unwrap();
+        let loaded: crate::session_ledger::ActiveMarker = toml::from_str(&saved).unwrap();
+        let mut snapshot = loaded.recovery.unwrap();
+        let mut recovered = snapshot.clone().into_session().unwrap();
+        backend
+            .values
+            .insert("AllowAutoGameMode".into(), RegistryValue::dword(0));
+        assert!(recovered.restore_with(&mut backend).is_empty());
+        assert_eq!(backend.power, ORIGINAL_GUID);
+        assert_eq!(backend.values["AllowAutoGameMode"], RegistryValue::dword(0));
+        assert!(!backend.values.contains_key("AutoGameModeEnabled"));
+        snapshot.game_mode[0].name = "Other".into();
+        assert!(snapshot.into_session().is_err());
+    }
+
+    #[test]
     fn partial_apply_can_restore_successful_changes() {
         let mut backend = MockBackend {
             write_failure: Some("AutoGameModeEnabled".to_string()),
@@ -649,7 +790,7 @@ mod tests {
         let mut backend = MockBackend {
             priority_report: PriorityBoostReport {
                 matched: 1,
-                already_elevated: 0,
+                already_elevated: Vec::new(),
                 changes: vec![change.clone()],
                 failures: Vec::new(),
             },
@@ -684,7 +825,7 @@ mod tests {
         let mut backend = MockBackend {
             priority_report: PriorityBoostReport {
                 matched: 1,
-                already_elevated: 0,
+                already_elevated: Vec::new(),
                 changes: vec![change.clone()],
                 failures: Vec::new(),
             },

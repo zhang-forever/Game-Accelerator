@@ -4,7 +4,7 @@ pub(crate) const GAME_MODE_VALUES: &[&str] = &["AllowAutoGameMode", "AutoGameMod
 
 /// Capture the original type and bytes, including non-DWORD values. Missing and
 /// unreadable registry values must remain distinguishable during rollback.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RegistryValue {
     pub kind: u32,
     pub bytes: Vec<u8>,

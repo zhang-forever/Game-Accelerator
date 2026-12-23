@@ -161,9 +161,10 @@ pub fn normalize_exe_name(name: &str) -> String {
 /// User lists accept the same basename/path spelling as automatic boost.
 pub fn matches_process_name(name: &str, names: &HashSet<String>) -> bool {
     let name = normalize_exe_name(name);
-    names
-        .iter()
-        .any(|candidate| normalize_exe_name(candidate) == name)
+    names.contains(&name)
+        || names
+            .iter()
+            .any(|candidate| normalize_exe_name(candidate) == name)
 }
 
 /// Whether an already-normalized executable basename belongs to a preset.
@@ -211,10 +212,14 @@ fn close_selected_processes_with(
     mut close: impl FnMut(u32, &str, u64) -> Result<(), String>,
 ) -> ProcessCloseReport {
     let mut report = ProcessCloseReport::default();
+    let whitelist: HashSet<_> = whitelist
+        .iter()
+        .map(|entry| normalize_exe_name(entry))
+        .collect();
     for (pid, name, start_time) in processes {
         let result = if pid == 0 || pid == std::process::id() || is_protected_process(&name) {
             Err("受保护进程，已保留".to_string())
-        } else if matches_process_name(&name, whitelist) {
+        } else if whitelist.contains(&normalize_exe_name(&name)) {
             Err("白名单进程，已保留".to_string())
         } else {
             close(pid, &name, start_time)
@@ -227,34 +232,33 @@ fn close_selected_processes_with(
     report
 }
 
-fn listed(name: &str, names: &[&str]) -> bool {
-    let normalized = normalize_exe_name(name);
+fn listed(normalized: &str, names: &[&str]) -> bool {
     names.iter().any(|candidate| {
         normalized == *candidate
-            || (!normalized.contains('.')
-                && candidate.strip_suffix(".exe") == Some(normalized.as_str()))
+            || (!normalized.contains('.') && candidate.strip_suffix(".exe") == Some(normalized))
     })
 }
 
 /// Only OS/security processes, for category labels that still distinguish games
 /// and voice tools from the Windows system category.
 pub fn is_protected_system_process(name: &str) -> bool {
-    listed(name, SYSTEM_PROCESSES)
+    listed(&normalize_exe_name(name), SYSTEM_PROCESSES)
 }
 
 pub fn is_competitive_game_process(name: &str) -> bool {
-    listed(name, COMPETITIVE_GAME_PROCESSES)
+    listed(&normalize_exe_name(name), COMPETITIVE_GAME_PROCESSES)
 }
 
 pub fn is_protected_process(name: &str) -> bool {
-    is_protected_system_process(name)
-        || is_competitive_game_process(name)
-        || listed(name, GAME_SUPPORT_PROCESSES)
-        || listed(name, VOICE_PROCESSES)
+    let name = normalize_exe_name(name);
+    listed(&name, SYSTEM_PROCESSES)
+        || listed(&name, COMPETITIVE_GAME_PROCESSES)
+        || listed(&name, GAME_SUPPORT_PROCESSES)
+        || listed(&name, VOICE_PROCESSES)
         // Service suffixes differ among Tencent game/anti-cheat releases.
-        || normalize_exe_name(name).starts_with("tensafe")
-        || normalize_exe_name(name).starts_with("ace-")
-        || normalize_exe_name(name).starts_with("sguard")
+        || name.starts_with("tensafe")
+        || name.starts_with("ace-")
+        || name.starts_with("sguard")
 }
 
 fn validate_process_identity(
@@ -421,6 +425,7 @@ pub(crate) unsafe fn process_image_name(
 
 /// Convert a Win32 FILETIME (100 ns ticks since 1601-01-01) into the Unix
 /// second timestamp used by `sysinfo::Process::start_time`.
+#[cfg(any(windows, test))]
 pub(crate) fn filetime_to_unix_seconds(filetime: u64) -> u64 {
     const TICKS_PER_SECOND: u64 = 10_000_000;
     const SECONDS_TO_UNIX_EPOCH: u64 = 11_644_473_600;

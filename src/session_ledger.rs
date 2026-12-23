@@ -62,6 +62,7 @@ impl SessionOptions {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ActiveMarker {
+    pub recovery: Option<crate::core::Recovery>,
     pub started: String,
     pub game: Option<String>,
     pub applied: Vec<String>,
@@ -198,23 +199,26 @@ fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("无法创建数据目录 {}：{error}", parent.display()))?;
     }
-    let name = path
-        .file_name()
-        .ok_or_else(|| format!("无效的数据文件路径：{}", path.display()))?;
-    let mut temporary_name = name.to_os_string();
-    temporary_name.push(format!(".{}.tmp", std::process::id()));
-    let temporary = path.with_file_name(temporary_name);
-    if let Err(error) = std::fs::write(&temporary, content) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(format!("无法写入 {}：{error}", temporary.display()));
+    crate::config::settings::atomic_write(path, content.as_bytes())
+        .map_err(|error| format!("无法更新 {}：{error}", path.display()))
+}
+
+/// The lock lives as long as the active boost, including its restore worker.
+pub fn lock_session(marker: &Path) -> Result<std::fs::File, String> {
+    let path = marker.with_extension("lock");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    match std::fs::rename(&temporary, path) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = std::fs::remove_file(&temporary);
-            Err(format!("无法更新 {}：{error}", path.display()))
-        }
-    }
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|error| format!("无法打开会话锁：{error}"))?;
+    file.try_lock()
+        .map_err(|error| format!("无法独占会话，请检查其他窗口：{error}"))?;
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -271,11 +275,23 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_session_cannot_overwrite_or_restore_live_owner() {
+        let dir = temp_dir("lock");
+        let path = dir.join(MARKER_FILE_NAME);
+        let owner = lock_session(&path).unwrap();
+        assert!(lock_session(&path).is_err());
+        drop(owner);
+        drop(lock_session(&path).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn marker_roundtrips_and_clears() {
         let dir = temp_dir("marker");
         let path = dir.join(MARKER_FILE_NAME);
         assert!(load_marker(&path).is_none());
         let marker = ActiveMarker {
+            recovery: None,
             started: "2026-01-01 10:00:00".to_string(),
             game: Some("cs2.exe".to_string()),
             options: SessionOptions {

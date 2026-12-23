@@ -40,10 +40,16 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
             ui.add_space(CARD_GAP);
             let previous_spacing = ui.spacing().item_spacing.x;
             ui.spacing_mut().item_spacing.x = CARD_GAP;
-            ui.columns(2, |cols| {
-                telemetry_card(&stats, &mut cols[0]);
-                system_status_card(app, &stats, &mut cols[1]);
-            });
+            if ui.available_width() < 700.0 {
+                telemetry_card(&stats, ui);
+                ui.add_space(CARD_GAP);
+                system_status_card(app, &stats, ui);
+            } else {
+                ui.columns(2, |cols| {
+                    telemetry_card(&stats, &mut cols[0]);
+                    system_status_card(app, &stats, &mut cols[1]);
+                });
+            }
             ui.spacing_mut().item_spacing.x = previous_spacing;
         });
 }
@@ -348,7 +354,7 @@ fn metric_row(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mut egui::
     const CARD_GAP: f32 = 16.0;
     let previous_spacing = ui.spacing().item_spacing.x;
     ui.spacing_mut().item_spacing.x = CARD_GAP;
-    ui.columns(4, |cols| {
+    let cpu_ram = |cols: &mut [egui::Ui]| {
         let frequency = stats
             .cpu_frequency_mhz
             .map(|mhz| format!(" · {}", format_cpu_frequency(mhz)))
@@ -387,8 +393,10 @@ fn metric_row(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mut egui::
             Some(stats.ram_usage_percent),
             Icon::Ram,
         );
+    };
+    let mut gpu_processes = |cols: &mut [egui::Ui]| {
         let _ = widgets::metric_card(
-            &mut cols[2],
+            &mut cols[0],
             "显卡",
             &if stats.gpu_available {
                 format!("{:.0}%", stats.gpu_usage)
@@ -404,7 +412,7 @@ fn metric_row(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mut egui::
             Icon::Gpu,
         );
         if widgets::metric_card(
-            &mut cols[3],
+            &mut cols[1],
             "运行进程",
             &stats.process_count.to_string(),
             "点击管理进程 →",
@@ -416,7 +424,18 @@ fn metric_row(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mut egui::
         {
             app.current_page = Page::Process;
         }
-    });
+    };
+    const MIN_TILE_WIDTH: f32 = 172.0;
+    if ui.available_width() < MIN_TILE_WIDTH * 4.0 + CARD_GAP * 3.0 {
+        ui.columns(2, cpu_ram);
+        ui.add_space(CARD_GAP);
+        ui.columns(2, gpu_processes);
+    } else {
+        ui.columns(4, |cols| {
+            cpu_ram(&mut cols[..2]);
+            gpu_processes(&mut cols[2..]);
+        });
+    }
     ui.spacing_mut().item_spacing.x = previous_spacing;
 }
 
@@ -479,20 +498,24 @@ fn telemetry_card(stats: &SystemStats, ui: &mut egui::Ui) {
             }
             TelemetryTab::DiskNetwork => {
                 let compact = ui.available_width() < 360.0;
-                let read = sanitize_rate(stats.disk_read_mb_s);
-                let write = sanitize_rate(stats.disk_write_mb_s);
-                let disk_value = format!("读 {read:.1} MB/s · 写 {write:.1} MB/s");
-                let disk_peak_text =
-                    format!("峰值 {:.1} MB/s", peak_sample(&stats.disk_history));
-                series_row_with(
-                    ui,
-                    "磁盘 I/O",
-                    &stats.disk_history,
-                    (&disk_value, &disk_peak_text),
-                    p.chart,
-                    DISK_CHART_MIN_SCALE_MB_S,
-                    compact,
-                );
+                if stats.disk_available {
+                    let read = sanitize_rate(stats.disk_read_mb_s);
+                    let write = sanitize_rate(stats.disk_write_mb_s);
+                    let disk_value = format!("读 {read:.1} MB/s · 写 {write:.1} MB/s");
+                    let disk_peak_text =
+                        format!("峰值 {:.1} MB/s", peak_sample(&stats.disk_history));
+                    series_row_with(
+                        ui,
+                        DISK_LABEL,
+                        &stats.disk_history,
+                        (&disk_value, &disk_peak_text),
+                        p.chart,
+                        DISK_CHART_MIN_SCALE_MB_S,
+                        compact,
+                    );
+                } else {
+                    ui.label(egui::RichText::new(format!("{DISK_LABEL} · 暂无读数")).size(12.0).color(p.text_secondary));
+                }
                 let rx = sanitize_rate(stats.net_rx_kb_s);
                 let tx = sanitize_rate(stats.net_tx_kb_s);
                 let net_value = format!("下载 {} · 上传 {}", format_net_rate(rx), format_net_rate(tx));
@@ -595,6 +618,12 @@ fn telemetry_card(stats: &SystemStats, ui: &mut egui::Ui) {
         }
     });
 }
+
+const DISK_LABEL: &str = if cfg!(windows) {
+    "物理磁盘"
+} else {
+    "进程 I/O 合计"
+};
 
 fn sanitize_rate(value: f32) -> f32 {
     if value.is_finite() {
@@ -827,10 +856,17 @@ fn system_status_card(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mu
             );
         }
         ui.add_space(2.0);
+        let disk = if stats.disk_available {
+            format!(
+                "读 {:.1} / 写 {:.1} MB/s",
+                sanitize_rate(stats.disk_read_mb_s),
+                sanitize_rate(stats.disk_write_mb_s)
+            )
+        } else {
+            "暂无读数".to_owned()
+        };
         let summary = format!(
-            "磁盘 读 {:.1} / 写 {:.1} MB/s · 网络 ↓ {} ↑ {}",
-            sanitize_rate(stats.disk_read_mb_s),
-            sanitize_rate(stats.disk_write_mb_s),
+            "{DISK_LABEL} {disk} · 网络 ↓ {} ↑ {}",
             format_net_rate(stats.net_rx_kb_s),
             format_net_rate(stats.net_tx_kb_s),
         );

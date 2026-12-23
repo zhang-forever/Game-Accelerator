@@ -7,6 +7,104 @@ use crate::core::process_manager::{
     is_protected_process, matches_process_name, normalize_exe_name,
 };
 use std::collections::HashSet;
+use std::sync::{mpsc, LazyLock};
+
+#[derive(Default)]
+pub struct SettingsCache {
+    picker: Option<GamePicker>,
+    lists_version: Option<u64>,
+    blacklist: Vec<(String, bool)>,
+    invalid_count: usize,
+    whitelist: Vec<WhitelistEntry>,
+    user_count: usize,
+}
+
+struct GamePicker {
+    previous_game: Option<String>,
+    result: mpsc::Receiver<Result<Option<std::path::PathBuf>, String>>,
+}
+
+fn start_game_picker(app: &mut GameAcceleratorApp, ctx: &egui::Context) {
+    let (sender, result) = mpsc::channel();
+    let ctx = ctx.clone();
+    let worker = std::thread::Builder::new()
+        .name("game-picker".into())
+        .spawn(move || {
+            let selection = crate::core::file_dialog::pick_executable();
+            if sender.send(selection).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+    match worker {
+        Ok(_) => {
+            app.settings_cache.picker = Some(GamePicker {
+                previous_game: app.config.selected_game.clone(),
+                result,
+            })
+        }
+        Err(error) => app.settings_status = Some(format!("⚠ 无法启动文件选择窗口：{error}")),
+    }
+}
+
+pub(crate) fn poll_game_picker(app: &mut GameAcceleratorApp) {
+    let Some(picker) = &app.settings_cache.picker else {
+        return;
+    };
+    let result = match picker.result.try_recv() {
+        Ok(result) => result,
+        Err(mpsc::TryRecvError::Empty) => return,
+        Err(mpsc::TryRecvError::Disconnected) => Err("文件选择窗口意外退出".to_owned()),
+    };
+    let stale = app.config.selected_game != picker.previous_game;
+    app.settings_cache.picker = None;
+    match result {
+        Ok(None) => {}
+        Ok(Some(_)) if stale => {
+            app.settings_status = Some("⚠ 当前游戏已更改，保留最新选择".to_owned())
+        }
+        Ok(Some(path)) => {
+            app.config.selected_game = Some(path.display().to_string());
+            app.save_config();
+            if save_accepted(app) {
+                app.settings_status = Some("✓ 已选择游戏可执行文件".to_owned());
+            }
+        }
+        Err(error) => app.settings_status = Some(format!("⚠ {error}")),
+    }
+}
+
+static DEFAULT_WHITELIST: LazyLock<HashSet<String>> = LazyLock::new(default_whitelist_names);
+
+impl SettingsCache {
+    fn refresh_lists(&mut self, config: &crate::config::AppConfig, version: u64) {
+        if self.lists_version == Some(version) {
+            return;
+        }
+        self.whitelist = sorted_whitelist_entries(&config.whitelist, &DEFAULT_WHITELIST);
+        self.user_count = self
+            .whitelist
+            .iter()
+            .take_while(|item| !item.is_default)
+            .count();
+        self.blacklist = config
+            .blacklist
+            .iter()
+            .map(|name| {
+                let ineffective =
+                    is_protected_process(name) || matches_process_name(name, &config.whitelist);
+                (name.clone(), ineffective)
+            })
+            .collect();
+        self.blacklist
+            .sort_by_cached_key(|(name, _)| name.to_lowercase());
+        self.invalid_count = self
+            .blacklist
+            .iter()
+            .filter(|(_, invalid)| *invalid)
+            .count();
+        self.lists_version = Some(version);
+    }
+}
 
 const DETECTED_LIST_SCROLL_HEIGHT: f32 = 260.0;
 
@@ -46,9 +144,8 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
 
                 let selected_game = app.config.selected_game.clone().unwrap_or_default();
                 let mut selected_preset: Option<&KnownGamePreset> = None;
-                let presets: Vec<&KnownGamePreset> = KNOWN_GAMES.iter().collect();
                 let column_count = if ui.available_width() >= 700.0 { 4 } else { 2 };
-                for chunk in presets.chunks(column_count) {
+                for chunk in KNOWN_GAMES.chunks(column_count) {
                     ui.columns(column_count, |columns| {
                         for (index, preset) in chunk.iter().enumerate() {
                             if index >= columns.len() {
@@ -66,7 +163,7 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                                 preset.matches_exe(&selected_game),
                                 installed.as_deref(),
                             ) {
-                                selected_preset = Some(*preset);
+                                selected_preset = Some(preset);
                             }
                         }
                     });
@@ -84,10 +181,7 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                         app.save_config();
                         if preset.is_competitive
                             && had_background_cleanup
-                            && app
-                                .settings_status
-                                .as_deref()
-                                .is_some_and(|status| status.starts_with('✓'))
+                            && save_accepted(app)
                         {
                             app.settings_status = Some(
                                 "提示：竞技预设默认关闭后台进程清理，以保护游戏与反作弊进程。"
@@ -179,7 +273,7 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                 );
                 ui.add_space(8.0);
                 let mut game = app.config.selected_game.clone().unwrap_or_default();
-                let mut browse = false;
+                let browsing = app.settings_cache.picker.is_some();
                 ui.horizontal(|ui| {
                     const BROWSE_BUTTON_WIDTH: f32 = 104.0;
                     const ROW_GAP: f32 = 8.0;
@@ -194,29 +288,18 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                             Some(game.clone())
                         };
                     }
+                    let label = if browsing { "选择中…" } else { "浏览 EXE…" };
                     if ui
-                        .add(
-                            theme::secondary_button(ui, "浏览 EXE…")
+                        .add_enabled(
+                            !browsing,
+                            theme::secondary_button(ui, label)
                                 .min_size(egui::vec2(BROWSE_BUTTON_WIDTH, 32.0)),
                         )
                         .clicked()
                     {
-                        browse = true;
+                        start_game_picker(app, ui.ctx());
                     }
                 });
-                if browse {
-                    if let Some(path) = crate::core::file_dialog::pick_executable() {
-                        app.config.selected_game = Some(path.display().to_string());
-                        app.save_config();
-                        if app
-                            .settings_status
-                            .as_deref()
-                            .is_some_and(|status| status.starts_with('✓'))
-                        {
-                            app.settings_status = Some("✓ 已选择游戏可执行文件".to_string());
-                        }
-                    }
-                }
             });
 
             ui.add_space(14.0);
@@ -298,6 +381,8 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
             status,
             if status.starts_with('✓') {
                 p.success
+            } else if status == crate::app::SAVING_SETTINGS {
+                p.accent_text
             } else {
                 p.warning
             },
@@ -481,13 +566,11 @@ fn hardware_card(ui: &mut egui::Ui, stats: &crate::monitor::SystemStats) {
 
 fn blacklist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     let p = theme::current(ui.ctx());
-    let whitelist = app.config.whitelist.clone();
-    let is_ineffective =
-        |name: &str| is_protected_process(name) || matches_process_name(name, &whitelist);
-    let mut names: Vec<String> = app.config.blacklist.iter().cloned().collect();
-    names.sort_by_key(|name| name.to_lowercase());
+    app.settings_cache
+        .refresh_lists(&app.config, app.config_lists_version);
+    let names = &app.settings_cache.blacklist;
     let total = names.len();
-    let invalid_count = names.iter().filter(|name| is_ineffective(name)).count();
+    let invalid_count = app.settings_cache.invalid_count;
 
     let mut cleanup_invalid = false;
     let mut clear_all = false;
@@ -554,8 +637,8 @@ fn blacklist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
         );
     } else {
         ui.horizontal_wrapped(|ui| {
-            for name in names.iter().take(visible_count) {
-                let ineffective = is_ineffective(name);
+            for (name, ineffective) in names.iter().take(visible_count) {
+                let ineffective = *ineffective;
                 let mut text = egui::text::LayoutJob::default();
                 text.append(
                     name,
@@ -650,31 +733,19 @@ fn blacklist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     }
     if cleanup_invalid {
         let before = app.config.blacklist.len();
-        app.config.blacklist.retain(|entry| !is_ineffective(entry));
+        for (name, invalid) in names {
+            if *invalid {
+                app.config.blacklist.remove(name);
+            }
+        }
         let removed = before - app.config.blacklist.len();
         app.settings_blacklist_expanded = false;
-        app.sync_process_list_flags();
-        app.save_config();
-        if app
-            .settings_status
-            .as_deref()
-            .is_some_and(|status| status.starts_with('✓'))
-        {
-            app.settings_status = Some(format!("✓ 已清理 {removed} 项无效名单"));
-        }
+        finish_settings_change(app, &format!("✓ 已清理 {removed} 项无效名单"));
     }
     if clear_all {
         app.config.blacklist.clear();
         app.settings_blacklist_expanded = false;
-        app.sync_process_list_flags();
-        app.save_config();
-        if app
-            .settings_status
-            .as_deref()
-            .is_some_and(|status| status.starts_with('✓'))
-        {
-            app.settings_status = Some("✓ 已清空清理名单".to_string());
-        }
+        finish_settings_change(app, "✓ 已清空清理名单");
     }
     if let Some(name) = remove {
         let name = normalize_exe_name(&name);
@@ -734,14 +805,18 @@ fn sorted_whitelist_entries(
     entries
 }
 
+// Action feedback describes the in-memory change. A later write error
+// takes precedence when the app polls the save worker.
+fn save_accepted(app: &GameAcceleratorApp) -> bool {
+    app.settings_status
+        .as_deref()
+        .is_some_and(|status| status == crate::app::SAVING_SETTINGS || status.starts_with('✓'))
+}
+
 fn finish_settings_change(app: &mut GameAcceleratorApp, message: &str) {
     app.sync_process_list_flags();
     app.save_config();
-    if app
-        .settings_status
-        .as_deref()
-        .is_some_and(|status| status.starts_with('✓'))
-    {
+    if save_accepted(app) {
         app.settings_status = Some(message.to_string());
     }
 }
@@ -753,10 +828,11 @@ fn whitelist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     let mut input = ui.data_mut(|data| data.get_temp_mut_or_default::<String>(input_id).clone());
     let mut expanded = ui.data_mut(|data| data.get_temp::<bool>(expanded_id).unwrap_or(false));
 
-    let defaults = default_whitelist_names();
-    let entries = sorted_whitelist_entries(&app.config.whitelist, &defaults);
+    app.settings_cache
+        .refresh_lists(&app.config, app.config_lists_version);
+    let entries = &app.settings_cache.whitelist;
     let total = entries.len();
-    let user_count = entries.iter().filter(|entry| !entry.is_default).count();
+    let user_count = app.settings_cache.user_count;
     let default_count = total - user_count;
 
     ui.horizontal_wrapped(|ui| {
@@ -879,7 +955,7 @@ fn whitelist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
 
     if let Some(entry) = remove {
         let normalized = normalize_exe_name(&entry);
-        if !normalized.is_empty() && !defaults.contains(&normalized) {
+        if !normalized.is_empty() && !DEFAULT_WHITELIST.contains(&normalized) {
             let before = app.config.whitelist.len();
             app.config
                 .whitelist
@@ -1092,11 +1168,7 @@ fn apply_detected_selection(
         app.config.select_game(exe_name);
     }
     app.save_config();
-    if app
-        .settings_status
-        .as_deref()
-        .is_some_and(|status| status.starts_with('✓'))
-    {
+    if save_accepted(app) {
         app.settings_status = Some(format!("✓ 已选择 {}", display_name));
     }
 }
@@ -1312,6 +1384,25 @@ fn game_profile_section(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_cache_tracks_invalid_entries_and_whitelist_edits() {
+        let mut config = crate::config::AppConfig::default();
+        config.blacklist.clear();
+        config
+            .blacklist
+            .extend(["custom-app.exe".to_string(), "system".to_string()]);
+        config.whitelist.clear();
+        let mut cache = SettingsCache::default();
+        cache.refresh_lists(&config, 0);
+        assert_eq!(cache.invalid_count, 1);
+        assert_eq!(cache.user_count, 0);
+        config.whitelist.insert("CUSTOM-APP.EXE".to_owned());
+        cache.refresh_lists(&config, 1);
+        assert_eq!(cache.invalid_count, 2);
+        assert_eq!(cache.user_count, 1);
+        assert_eq!(cache.blacklist[0].0, "custom-app.exe");
+    }
 
     #[test]
     fn whitelist_entries_place_user_items_before_read_only_defaults() {

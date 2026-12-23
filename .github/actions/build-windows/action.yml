@@ -1,0 +1,126 @@
+name: Build Windows packages
+description: Check, test and package the Windows release binary
+inputs:
+  standalone:
+    description: Include the separately downloadable EXE in the release checksums
+    default: "false"
+outputs:
+  package:
+    description: Verified filename stem for the ZIP and MSI
+    value: ${{ steps.verify.outputs.package }}
+runs:
+  using: composite
+  steps:
+    - name: Check formatting
+      shell: pwsh
+      run: cargo fmt --all -- --check
+
+    - name: Clippy
+      shell: pwsh
+      run: cargo clippy --locked --all-targets -- -D warnings
+
+    - name: Test
+      shell: pwsh
+      run: cargo test --locked
+
+    - name: Build release binary
+      shell: pwsh
+      run: cargo build --locked --release
+
+    - name: Read-only diagnostics smoke test
+      shell: pwsh
+      run: |
+        $reportDir = Join-Path $env:RUNNER_TEMP 'game-accelerator-diagnostics'
+        New-Item -ItemType Directory -Path $reportDir -Force | Out-Null
+        $reportPath = Join-Path $reportDir 'diagnostics.toml'
+        $arguments = '--config-dir "{0}" --diagnose "{1}"' -f $reportDir, $reportPath
+        $process = Start-Process -FilePath '.\target\release\game-accelerator.exe' -ArgumentList $arguments -WindowStyle Hidden -PassThru
+        if (-not $process.WaitForExit(60000)) {
+          try { $process.Kill() } catch {}
+          throw 'Diagnostics timed out after 60 seconds.'
+        }
+        $process.Refresh()
+        if ($process.ExitCode -ne 0) {
+          throw "Diagnostics failed with exit code $($process.ExitCode)."
+        }
+        if (-not (Test-Path -LiteralPath $reportPath -PathType Leaf)) {
+          throw 'Diagnostics did not create the expected report.'
+        }
+        if ((Get-Item -LiteralPath $reportPath).Length -eq 0) {
+          throw 'The diagnostic report is empty.'
+        }
+
+        $report = Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8
+        if ($report -notmatch '(?m)^read_only\s*=\s*true\s*$') {
+          throw 'Diagnostic report is not marked read_only = true.'
+        }
+
+        $manifest = Get-Content -LiteralPath 'Cargo.toml' -Raw -Encoding UTF8
+        $packageMatch = [regex]::Match($manifest, '(?ms)^\[package\]\s*(?<package>.*?)(?=^\[|\z)')
+        $versionMatch = [regex]::Match($packageMatch.Groups['package'].Value, '(?m)^version\s*=\s*"([^"]+)"')
+        if (-not $versionMatch.Success) {
+          throw 'Cannot read the package version from Cargo.toml.'
+        }
+        $expectedVersion = $versionMatch.Groups[1].Value
+        if ($report -notmatch ('(?m)^version\s*=\s*"' + [regex]::Escape($expectedVersion) + '"\s*$')) {
+          throw "Diagnostic report version does not match Cargo.toml version $expectedVersion."
+        }
+
+        if ($report -notmatch '(?m)^cpu_name\s*=\s*"[^"]+"\s*$') {
+          throw 'Diagnostic report has an empty cpu_name.'
+        }
+        $threadsMatch = [regex]::Match($report, '(?m)^cpu_threads\s*=\s*(\d+)\s*$')
+        if (-not $threadsMatch.Success -or [int]$threadsMatch.Groups[1].Value -le 0) {
+          throw 'Diagnostic report has no CPU threads.'
+        }
+        $ramMatch = [regex]::Match($report, '(?m)^ram_total_gb\s*=\s*([0-9.]+)\s*$')
+        if (-not $ramMatch.Success -or [double]::Parse($ramMatch.Groups[1].Value, [System.Globalization.CultureInfo]::InvariantCulture) -le 0) {
+          throw 'Diagnostic report has no total RAM.'
+        }
+
+        $configMatch = [regex]::Match($report, '(?m)^config_path\s*=\s*["''](.+)["'']\s*$')
+        if (-not $configMatch.Success) {
+          throw 'Diagnostic report is missing config_path.'
+        }
+        $configPath = $configMatch.Groups[1].Value -replace '\\\\', '\'
+        $expectedRoot = [System.IO.Path]::GetFullPath($reportDir).TrimEnd('\') + '\'
+        $resolvedConfig = [System.IO.Path]::GetFullPath($configPath)
+        if (-not $resolvedConfig.StartsWith($expectedRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+          throw "Diagnostic config path is outside the temporary config directory: $resolvedConfig"
+        }
+
+    - name: Package portable app
+      shell: pwsh
+      run: .\scripts\build-local.ps1 -SkipBuild
+
+    - name: Cache WiX and UI extension
+      id: wix
+      uses: actions/cache@v5
+      with:
+        path: |
+          ~/.dotnet/tools/wix.exe
+          ~/.dotnet/tools/.store/wix/5.0.2
+          ~/.wix/extensions/WixToolset.UI.wixext/5.0.2
+        key: wix-${{ runner.os }}-${{ runner.arch }}-5.0.2
+
+    - name: Install WiX toolset
+      if: steps.wix.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: |
+        dotnet tool update --global wix --version 5.0.2
+        if ($LASTEXITCODE -ne 0) { throw "dotnet tool update failed with exit code $LASTEXITCODE." }
+        & "$env:USERPROFILE\.dotnet\tools\wix.exe" extension add -g WixToolset.UI.wixext/5.0.2
+        if ($LASTEXITCODE -ne 0) { throw "wix extension add failed with exit code $LASTEXITCODE." }
+
+    - name: Build MSI installer
+      shell: pwsh
+      run: .\scripts\build-installer.ps1 -SkipBuild
+
+    - name: Verify packages and generate release checksums
+      id: verify
+      shell: pwsh
+      env:
+        STANDALONE: ${{ inputs.standalone }}
+      run: |
+        $baseName = .\scripts\verify-release.ps1 -PackagesOnly:($env:STANDALONE -ne 'true')
+        "package=$baseName" >> $env:GITHUB_OUTPUT

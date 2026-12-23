@@ -1,14 +1,49 @@
 # Game Accelerator
 
-A Windows 10/11 tool for managing local resources and game settings, built with Rust and egui. The current local source version is **1.5.0**; the four competitive presets (VALORANT, League of Legends, CrossFire, and NZM Future) are shortcuts, and any game EXE works through manual entry, the native Browse EXE picker, or the detected-games list.
+A Windows 10/11 tool for managing local resources and game settings, built with Rust and egui. The current local source version is **1.6.0**; the four competitive presets (VALORANT, League of Legends, CrossFire, and NZM Future) are shortcuts, and any game EXE works through manual entry, the native Browse EXE picker, or the detected-games list.
 
 [简体中文](README.md) · [GitHub Releases](https://github.com/zhang-forever/Game-Accelerator/releases) · [MIT](LICENSE)
 
-Version 1.5.0 defaults to the Ant Design light theme, and the top bar switches live between Ant Design, shadcn, Linear, and GitHub themes. Performance Overview brings game presets, session controls, and resource cards of equal width together: the CPU card shows live frequency, power, and ACPI thermal-zone temperature, the GPU card shows utilization and dedicated VRAM, and telemetry tabs cover live curves, Disk and Network, and thread load. Process Management offers three views: Categories, Process Tree, and Process List, including Disk I/O and opening a process's file location in Explorer. System Optimization includes system settings and a reversible Startup Apps manager. The Save and Restore Defaults buttons stay at the bottom of Preferences, which also offers an opt-in session-scoped target game priority boost, arbitrary game EXE selection, a native Browse EXE picker, and the full detected-games list. Sampling and UI repainting rates drop automatically while the window is minimized. The default window is 1280×800, with a minimum size of 880×560 and scrollable page content.
+Version 1.6.0 defaults to the Liquid Glass dark theme with translucent glass cards, flowing borders, and soft motion; the top bar switches live between Liquid Glass, Pure White, and Pure Black themes. Performance Overview brings game presets, session controls, and resource cards of equal width together: the CPU card shows live frequency, power, and ACPI thermal-zone temperature, the GPU card shows utilization and dedicated VRAM, and telemetry tabs cover live curves, Disk and Network, and thread load. Process Management offers three views: Categories, Process Tree, and Process List, including Disk I/O and opening a process's file location in Explorer. System Optimization includes system settings and a reversible Startup Apps manager. The Save and Restore Defaults buttons stay at the bottom of Preferences, which also offers an opt-in session-scoped target game priority boost, arbitrary game EXE selection, a native Browse EXE picker, and the full detected-games list. Sampling and UI repainting rates drop automatically while the window is minimized. The default window is 1280×800, with a minimum size of 880×560 and scrollable page content.
 
 ![Game Accelerator Performance Overview](docs/screenshot.png)
 
 ## Release notes
+
+### v1.6.0
+
+This release refreshes the interface and interaction design, adds the Liquid Glass dark theme, reduces the theme list to three, and unifies typography and layout spacing.
+
+#### Highlights
+
+- **Liquid Glass theme**: the default dark theme uses translucent glass cards, a soft ambient gradient backdrop, white hairline borders, and a top edge highlight, with flowing hover borders and glow.
+- **Interface motion**: click ripples and hover shimmer on primary buttons, a liquid-metal logo badge, jelly toggle switches, smoothed charts with gradient fills, an activity orb for active states, and animated navigation selection.
+- **Three themes**: Liquid Glass, Pure White, and Pure Black, switchable live from the top bar.
+
+#### Improvements
+
+- Unified type scale for page titles, card headings, body text, captions, and metric values.
+- Refined spacing across the sidebar, content margins, card gaps, and button heights; fixed the clipped save footer on Preferences.
+- Smoothed chart curves with lighter fills and glow to reduce visual weight on glass surfaces.
+- Throttled animation repaints so the idle UI no longer refreshes at high frequency.
+- Legacy theme values in existing configs migrate automatically to Pure White or Pure Black.
+
+#### Compatibility and safety
+
+- Boost logic, config structure, and restore behavior are unchanged; the app still runs without elevation by default.
+- Buttons now expose accessibility roles and labels.
+
+#### Verification
+
+- `cargo fmt --all -- --check`
+- `cargo clippy --locked --all-targets --release -- -D warnings`
+- `cargo test --locked --release` (236 passed)
+- GUI smoke captures verified for all three themes
+- GitHub Actions: Windows CI, macOS cross-check, and Release workflows
+
+**Full changelog**: https://github.com/zhang-forever/Game-Accelerator/compare/v1.5.0...v1.6.0
+
+Downloads and checksum files are available under [GitHub Releases](https://github.com/zhang-forever/Game-Accelerator/releases/tag/v1.6.0).
 
 ### v1.5.0
 
@@ -122,7 +157,7 @@ To run from this repository:
 3. Choose a game preset in “性能概览” (Performance Overview) or “偏好设置” (Preferences), or enter/browse any game EXE, and keep the default options for the first trial. Click “启动加速” (Start Boost) and keep the app running during your game.
 4. Click “停止并恢复原设置” (Stop and Restore Original Settings) or close the app normally after playing to restore the power plan, Windows Game Mode, and (when enabled) target-game priority settings that were active before the session. Check the status messages for the result.
 
-The local source can build both a 1.5.0 portable ZIP and a Windows MSI installer. For GitHub downloads, check the versions and attachments listed on Releases. The older v1.0.0 EXE does not include the session restoration and defaults described here.
+The local source can build both a 1.6.0 portable ZIP and a Windows MSI installer. For GitHub downloads, check the versions and attachments listed on Releases. The older v1.0.0 EXE does not include the session restoration and defaults described here.
 
 ## Defaults and restoration
 
@@ -175,8 +210,8 @@ dist/
 │   ├── Diagnostics.cmd
 │   ├── 使用说明.txt
 │   └── SHA256SUMS.txt
-├── GameAccelerator-1.5.0-windows-x64.zip
-└── GameAccelerator-1.5.0-windows-x64.zip.sha256
+├── GameAccelerator-1.6.0-windows-x64.zip
+└── GameAccelerator-1.6.0-windows-x64.zip.sha256
 ```
 
 Packaging preserves existing directories. The ZIP includes only the distribution files above and excludes runtime `data`, configuration, and diagnostic reports. Use `Get-FileHash -Algorithm SHA256` to compare ZIP and EXE hashes with the supplied checksum files.
@@ -200,8 +235,8 @@ Default outputs:
 
 ```text
 dist/
-├── GameAccelerator-1.5.0-windows-x64.msi
-└── GameAccelerator-1.5.0-windows-x64.msi.sha256
+├── GameAccelerator-1.6.0-windows-x64.msi
+└── GameAccelerator-1.6.0-windows-x64.msi.sha256
 ```
 
 The MSI installs per user: the wizard accepts any writable directory and defaults to `%LOCALAPPDATA%\Programs\Game Accelerator`. It creates Start Menu and Desktop shortcuts, requires no administrator privileges, and replaces older versions through a fixed UpgradeCode. The installer definition lives in `wix/main.wxs` and the license text in `wix/License.rtf`.

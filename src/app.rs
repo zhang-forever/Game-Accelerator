@@ -1416,12 +1416,14 @@ fn navigation_row(
     let p = theme::current(ui.ctx());
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), egui::Sense::click());
-    let selected_t = ui
-        .ctx()
-        .animate_bool_with_time(ui.id().with(("nav_selected", label)), selected, 0.18);
-    let hover_t = ui
-        .ctx()
-        .animate_bool_with_time(ui.id().with(("nav_hover", label)), response.hovered(), 0.12);
+    let selected_t =
+        ui.ctx()
+            .animate_bool_with_time(ui.id().with(("nav_selected", label)), selected, 0.18);
+    let hover_t = ui.ctx().animate_bool_with_time(
+        ui.id().with(("nav_hover", label)),
+        response.hovered(),
+        0.12,
+    );
     let hover_fill = theme::lerp_color(
         egui::Color32::TRANSPARENT,
         theme::with_alpha(p.surface, 255),

@@ -115,7 +115,12 @@ fn session_card(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mut egui
                     } else {
                         ("选择游戏后开始".to_string(), p.text_secondary, p.surface)
                     };
-                    widgets::activity_orb(ui, fg, active || app.is_boosting || app.is_restoring, 14.0);
+                    widgets::activity_orb(
+                        ui,
+                        fg,
+                        active || app.is_boosting || app.is_restoring,
+                        14.0,
+                    );
                     widgets::pill_badge(ui, &status, fg, bg);
                     if custom_profile {
                         widgets::pill_badge(ui, "已自定义", p.accent_text, p.accent_bg);

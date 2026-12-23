@@ -305,7 +305,10 @@ pub fn sparkline_with_min_scale(
     // Soft glow under the main stroke.
     painter.add(egui::Shape::line(
         curve.clone(),
-        egui::Stroke::new(5.0_f32, theme::with_alpha(color, if p.is_dark { 14 } else { 12 })),
+        egui::Stroke::new(
+            5.0_f32,
+            theme::with_alpha(color, if p.is_dark { 14 } else { 12 }),
+        ),
     ));
     painter.add(egui::Shape::line(curve, egui::Stroke::new(1.8_f32, color)));
     if let Some(last) = points.last().copied() {
@@ -338,7 +341,11 @@ fn smooth_curve(points: &[egui::Pos2], usable: egui::Rect) -> Vec<egui::Pos2> {
     const SUBDIVISIONS: usize = 6;
     let mut out = Vec::with_capacity(points.len() * SUBDIVISIONS);
     for index in 0..points.len() - 1 {
-        let p0 = if index == 0 { points[0] } else { points[index - 1] };
+        let p0 = if index == 0 {
+            points[0]
+        } else {
+            points[index - 1]
+        };
         let p1 = points[index];
         let p2 = points[index + 1];
         let p3 = if index + 2 < points.len() {

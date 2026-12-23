@@ -7,11 +7,7 @@ pub enum UiTheme {
     #[default]
     #[serde(alias = "LiquidGlass")]
     LiquidGlassDark,
-    #[serde(
-        alias = "AntDesignLight",
-        alias = "ShadcnLight",
-        alias = "ShadcnDark"
-    )]
+    #[serde(alias = "AntDesignLight", alias = "ShadcnLight", alias = "ShadcnDark")]
     PureWhite,
     #[serde(
         alias = "LinearDark",
@@ -273,7 +269,11 @@ impl CardFrame {
         let glow = ui.ctx().animate_bool_with_time(glow_id, hovered, 0.18);
         if glow > 0.01 {
             let time = ui.ctx().input(|i| i.time) as f32;
-            let flow = if hovered { Some((time * 0.55) % 1.0) } else { None };
+            let flow = if hovered {
+                Some((time * 0.55) % 1.0)
+            } else {
+                None
+            };
             paint_glow_border(ui.painter(), rect, 12.0, p.glow, glow, flow);
             ui.ctx().request_repaint();
         } else if p.glass {
@@ -393,7 +393,11 @@ fn paint_soft_orb(
         );
     }
     for step in 0..SEGMENTS {
-        mesh.add_triangle(center_idx, center_idx + 1 + step as u32, center_idx + 2 + step as u32);
+        mesh.add_triangle(
+            center_idx,
+            center_idx + 1 + step as u32,
+            center_idx + 2 + step as u32,
+        );
     }
     painter.add(egui::Shape::mesh(mesh));
 }
@@ -404,8 +408,10 @@ pub fn liquid_metal_badge(painter: &egui::Painter, rect: egui::Rect, rounding: f
     painter.rect_filled(rect, Rounding::same(rounding), p.accent);
     let clip = painter.with_clip_rect(rect.shrink(1.0));
     let phase = (time * 0.35).sin() * 0.5 + 0.5;
-    let band_center =
-        egui::lerp(rect.left() - rect.width() * 0.4..=rect.right() + rect.width() * 0.4, phase);
+    let band_center = egui::lerp(
+        rect.left() - rect.width() * 0.4..=rect.right() + rect.width() * 0.4,
+        phase,
+    );
     let band_width = rect.width() * 0.55;
     let skew = rect.height() * 0.6;
     for (offset, alpha) in [(-0.35_f32, 26.0_f32), (0.0, 52.0), (0.35, 22.0)] {
@@ -484,8 +490,8 @@ impl egui::Widget for GlowButton {
         } else {
             p.text_primary
         };
-        let galley = ui
-            .fonts(|fonts| fonts.layout_no_wrap(self.text.clone(), font.clone(), text_color));
+        let galley =
+            ui.fonts(|fonts| fonts.layout_no_wrap(self.text.clone(), font.clone(), text_color));
         let width = self
             .min_size
             .x
@@ -500,8 +506,12 @@ impl egui::Widget for GlowButton {
         let id = response.id;
         let hovered = enabled && response.hovered();
         let pressed = enabled && response.is_pointer_button_down_on();
-        let hover = ui.ctx().animate_bool_with_time(id.with("hover"), hovered, 0.14);
-        let press = ui.ctx().animate_bool_with_time(id.with("press"), pressed, 0.07);
+        let hover = ui
+            .ctx()
+            .animate_bool_with_time(id.with("hover"), hovered, 0.14);
+        let press = ui
+            .ctx()
+            .animate_bool_with_time(id.with("press"), pressed, 0.07);
         let draw_rect = rect.shrink(press * 1.2);
         let rounding = Rounding::same(8.0);
         let painter = ui.painter();
@@ -568,18 +578,23 @@ impl egui::Widget for GlowButton {
                 .data_mut(|data| data.insert_temp(ripple_id, (now, origin)));
         }
         if enabled {
-            if let Some((started, origin)) =
-                ui.ctx().data(|data| data.get_temp::<(f64, egui::Vec2)>(ripple_id))
+            if let Some((started, origin)) = ui
+                .ctx()
+                .data(|data| data.get_temp::<(f64, egui::Vec2)>(ripple_id))
             {
                 let elapsed = (ui.ctx().input(|i| i.time) - started) as f32;
                 const RIPPLE_DURATION: f32 = 0.45;
-                if elapsed >= 0.0 && elapsed < RIPPLE_DURATION {
+                if (0.0..RIPPLE_DURATION).contains(&elapsed) {
                     let t = elapsed / RIPPLE_DURATION;
                     let max_radius = (size.x.max(size.y) * 0.9).max(24.0);
                     let radius = max_radius * ease_out_cubic(t);
                     let alpha = (70.0 * (1.0 - t)) as u8;
                     let clip = painter.with_clip_rect(draw_rect);
-                    clip.circle_filled(rect.min + origin, radius, with_alpha(Color32::WHITE, alpha));
+                    clip.circle_filled(
+                        rect.min + origin,
+                        radius,
+                        with_alpha(Color32::WHITE, alpha),
+                    );
                     ui.ctx().request_repaint();
                 } else if elapsed >= RIPPLE_DURATION {
                     ui.ctx()

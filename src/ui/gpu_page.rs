@@ -502,7 +502,7 @@ fn detected_games_card(
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(&game.display_name)
-                                            .size(13.5)
+                                            .size(13.0)
                                             .strong()
                                             .color(p.text_primary),
                                     )
@@ -512,7 +512,7 @@ fn detected_games_card(
                             });
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(&path_text).size(11.5).color(p.text_dim),
+                                    egui::RichText::new(&path_text).size(12.0).color(p.text_dim),
                                 )
                                 .truncate(),
                             )
@@ -741,7 +741,7 @@ fn configured_badge(ui: &mut egui::Ui, color: egui::Color32) {
                     );
                 };
                 let draw_label = |ui: &mut egui::Ui| {
-                    ui.label(egui::RichText::new("已设高性能").size(11.5).color(color));
+                    ui.label(egui::RichText::new("已设高性能").size(12.0).color(color));
                 };
                 if ui.layout().main_dir() == egui::Direction::RightToLeft {
                     // The parent row places the first widget on the right.
@@ -764,7 +764,7 @@ fn detected_adapters_list(ui: &mut egui::Ui, snap: &SystemStats) {
     if gpus.len() > 1 {
         ui.label(
             egui::RichText::new(format!("检测到 {} 块显卡", gpus.len()))
-                .size(12.5)
+                .size(13.0)
                 .strong()
                 .color(p.text_primary),
         );
@@ -787,7 +787,7 @@ fn detected_adapters_list(ui: &mut egui::Ui, snap: &SystemStats) {
                 } else {
                     &gpu.name
                 })
-                .size(12.5)
+                .size(13.0)
                 .strong()
                 .color(p.text_primary),
             );

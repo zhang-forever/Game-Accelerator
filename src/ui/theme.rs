@@ -1,34 +1,39 @@
 use egui::{Color32, FontFamily, FontId, Rounding, Shadow, Stroke, TextStyle};
 use serde::{Deserialize, Serialize};
 
-/// Selectable color schemes modeled on widely used open-source design systems.
-/// The persisted value is part of the user config.
+/// Selectable color schemes. The persisted value is part of the user config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum UiTheme {
     #[default]
-    AntDesignLight,
-    #[serde(alias = "ShadcnDark")]
-    ShadcnLight,
-    #[serde(alias = "CatppuccinMocha")]
-    LinearDark,
-    #[serde(alias = "FluentDark")]
-    GitHubDark,
+    #[serde(alias = "LiquidGlass")]
+    LiquidGlassDark,
+    #[serde(
+        alias = "AntDesignLight",
+        alias = "ShadcnLight",
+        alias = "ShadcnDark"
+    )]
+    PureWhite,
+    #[serde(
+        alias = "LinearDark",
+        alias = "GitHubDark",
+        alias = "CatppuccinMocha",
+        alias = "FluentDark"
+    )]
+    PureBlack,
 }
 
 impl UiTheme {
-    pub const ALL: [UiTheme; 4] = [
-        UiTheme::AntDesignLight,
-        UiTheme::ShadcnLight,
-        UiTheme::LinearDark,
-        UiTheme::GitHubDark,
+    pub const ALL: [UiTheme; 3] = [
+        UiTheme::LiquidGlassDark,
+        UiTheme::PureWhite,
+        UiTheme::PureBlack,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            UiTheme::AntDesignLight => "Ant Design",
-            UiTheme::ShadcnLight => "shadcn",
-            UiTheme::LinearDark => "Linear",
-            UiTheme::GitHubDark => "GitHub",
+            UiTheme::LiquidGlassDark => "液态玻璃",
+            UiTheme::PureWhite => "纯白",
+            UiTheme::PureBlack => "纯黑",
         }
     }
 }
@@ -71,138 +76,117 @@ pub struct Palette {
     pub knob_off: Color32,
     /// Subtle card shadow opacity in light mode; zero in dark mode.
     pub shadow_alpha: u8,
+    /// Animated highlight color for hover glow and flowing borders.
+    pub glow: Color32,
+    /// Translucent surfaces over an ambient gradient backdrop.
+    pub glass: bool,
 }
 
 const fn rgb(red: u8, green: u8, blue: u8) -> Color32 {
     Color32::from_rgb(red, green, blue)
 }
 
-const ANT_DESIGN_LIGHT: Palette = Palette {
+const PURE_WHITE: Palette = Palette {
     is_dark: false,
-    bg: rgb(0xEE, 0xF0, 0xF3),
+    bg: rgb(0xFF, 0xFF, 0xFF),
     sidebar_bg: rgb(0xFF, 0xFF, 0xFF),
     card_bg: rgb(0xFF, 0xFF, 0xFF),
-    card_border: rgb(0xD5, 0xDA, 0xE2),
-    divider: rgb(0xD8, 0xDD, 0xE4),
+    card_border: rgb(0xE4, 0xE4, 0xE7),
+    divider: rgb(0xEA, 0xEA, 0xED),
     input_bg: rgb(0xFF, 0xFF, 0xFF),
-    surface: rgb(0xF1, 0xF2, 0xF4),
-    surface_hover: rgb(0xE2, 0xE6, 0xEC),
-    accent: rgb(0x16, 0x77, 0xFF),
-    accent_text: rgb(0x16, 0x77, 0xFF),
-    accent_bg: rgb(0xE6, 0xF4, 0xFF),
+    surface: rgb(0xF5, 0xF5, 0xF7),
+    surface_hover: rgb(0xEB, 0xEB, 0xEF),
+    accent: rgb(0x11, 0x11, 0x14),
+    accent_text: rgb(0x11, 0x11, 0x14),
+    accent_bg: rgb(0xEF, 0xEF, 0xF2),
     accent_fg: rgb(0xFF, 0xFF, 0xFF),
-    chart: rgb(0x16, 0x77, 0xFF),
-    chart_ram: rgb(0x59, 0x7E, 0xF7),
-    chart_gpu: rgb(0x13, 0xC2, 0xC2),
-    text_primary: rgb(0x14, 0x14, 0x14),
-    text_secondary: rgb(0x3F, 0x3F, 0x3F),
-    text_dim: rgb(0x5C, 0x5C, 0x5C),
-    success: rgb(0x38, 0x9E, 0x0D),
-    success_bg: rgb(0xF6, 0xFF, 0xED),
-    warning: rgb(0xD4, 0x88, 0x06),
-    warning_bg: rgb(0xFF, 0xFB, 0xE6),
-    danger: rgb(0xCF, 0x13, 0x22),
-    danger_bg: rgb(0xFF, 0xF1, 0xF0),
-    knob_off: Color32::WHITE,
-    shadow_alpha: 12,
-};
-
-const SHADCN_LIGHT: Palette = Palette {
-    is_dark: false,
-    bg: rgb(0xF2, 0xF2, 0xF4),
-    sidebar_bg: rgb(0xFF, 0xFF, 0xFF),
-    card_bg: rgb(0xFF, 0xFF, 0xFF),
-    card_border: rgb(0xD1, 0xD1, 0xD8),
-    divider: rgb(0xD4, 0xD4, 0xDB),
-    input_bg: rgb(0xFF, 0xFF, 0xFF),
-    surface: rgb(0xF1, 0xF1, 0xF3),
-    surface_hover: rgb(0xE0, 0xE0, 0xE5),
-    accent: rgb(0x18, 0x18, 0x1B),
-    accent_text: rgb(0x18, 0x18, 0x1B),
-    accent_bg: rgb(0xEC, 0xEC, 0xEF),
-    accent_fg: rgb(0xFA, 0xFA, 0xFA),
-    chart: rgb(0x18, 0x18, 0x1B),
-    chart_ram: rgb(0x52, 0x52, 0x5B),
-    chart_gpu: rgb(0x64, 0x74, 0x8B),
-    text_primary: rgb(0x09, 0x09, 0x0B),
-    text_secondary: rgb(0x3F, 0x3F, 0x46),
-    text_dim: rgb(0x52, 0x52, 0x5B),
-    success: rgb(0x04, 0x78, 0x57),
-    success_bg: rgb(0xEC, 0xFD, 0xF5),
-    warning: rgb(0xB4, 0x53, 0x09),
+    chart: rgb(0x11, 0x11, 0x14),
+    chart_ram: rgb(0x5A, 0x5A, 0x63),
+    chart_gpu: rgb(0x8A, 0x8A, 0x94),
+    text_primary: rgb(0x0A, 0x0A, 0x0C),
+    text_secondary: rgb(0x44, 0x44, 0x4C),
+    text_dim: rgb(0x70, 0x70, 0x7A),
+    success: rgb(0x0E, 0x7A, 0x4A),
+    success_bg: rgb(0xEC, 0xFD, 0xF3),
+    warning: rgb(0xA8, 0x5A, 0x00),
     warning_bg: rgb(0xFF, 0xFB, 0xEB),
-    danger: rgb(0xDC, 0x26, 0x26),
+    danger: rgb(0xC9, 0x1D, 0x1D),
     danger_bg: rgb(0xFE, 0xF2, 0xF2),
     knob_off: Color32::WHITE,
     shadow_alpha: 10,
+    glow: rgb(0x11, 0x11, 0x14),
+    glass: false,
 };
 
-const LINEAR_DARK: Palette = Palette {
+const PURE_BLACK: Palette = Palette {
     is_dark: true,
-    bg: rgb(0x08, 0x09, 0x0A),
-    sidebar_bg: rgb(0x0F, 0x10, 0x11),
-    card_bg: rgb(0x14, 0x15, 0x16),
-    card_border: rgb(0x23, 0x25, 0x2A),
-    divider: rgb(0x1F, 0x21, 0x26),
-    input_bg: rgb(0x0F, 0x10, 0x11),
-    surface: rgb(0x1C, 0x1D, 0x21),
-    surface_hover: rgb(0x26, 0x28, 0x2E),
-    accent: rgb(0x5E, 0x6A, 0xD2),
-    accent_text: rgb(0x8E, 0x98, 0xF5),
-    accent_bg: rgb(0x1F, 0x22, 0x3A),
-    accent_fg: rgb(0xFF, 0xFF, 0xFF),
-    chart: rgb(0x7C, 0x86, 0xE8),
-    chart_ram: rgb(0x94, 0xA3, 0xB8),
-    chart_gpu: rgb(0x64, 0x74, 0x8B),
-    text_primary: rgb(0xF7, 0xF8, 0xF8),
-    text_secondary: rgb(0x9C, 0xA1, 0xAA),
-    text_dim: rgb(0x6B, 0x70, 0x78),
+    bg: rgb(0x00, 0x00, 0x00),
+    sidebar_bg: rgb(0x00, 0x00, 0x00),
+    card_bg: rgb(0x0B, 0x0B, 0x0C),
+    card_border: rgb(0x26, 0x26, 0x2A),
+    divider: rgb(0x1C, 0x1C, 0x1F),
+    input_bg: rgb(0x08, 0x08, 0x09),
+    surface: rgb(0x14, 0x14, 0x16),
+    surface_hover: rgb(0x20, 0x20, 0x23),
+    accent: rgb(0xF5, 0xF5, 0xF5),
+    accent_text: rgb(0xFF, 0xFF, 0xFF),
+    accent_bg: rgb(0x1D, 0x1D, 0x20),
+    accent_fg: rgb(0x00, 0x00, 0x00),
+    chart: rgb(0xF5, 0xF5, 0xF5),
+    chart_ram: rgb(0x9A, 0x9A, 0xA3),
+    chart_gpu: rgb(0x6E, 0x6E, 0x78),
+    text_primary: rgb(0xFA, 0xFA, 0xFA),
+    text_secondary: rgb(0xA0, 0xA0, 0xA8),
+    text_dim: rgb(0x6C, 0x6C, 0x74),
     success: rgb(0x4A, 0xDE, 0x80),
-    success_bg: rgb(0x13, 0x26, 0x1B),
+    success_bg: rgb(0x10, 0x24, 0x18),
     warning: rgb(0xFB, 0xBF, 0x24),
-    warning_bg: rgb(0x29, 0x21, 0x12),
+    warning_bg: rgb(0x26, 0x1E, 0x10),
     danger: rgb(0xF8, 0x71, 0x71),
-    danger_bg: rgb(0x2A, 0x15, 0x18),
+    danger_bg: rgb(0x2A, 0x14, 0x16),
     knob_off: Color32::WHITE,
     shadow_alpha: 0,
+    glow: rgb(0xFF, 0xFF, 0xFF),
+    glass: false,
 };
 
-const GITHUB_DARK: Palette = Palette {
+const LIQUID_GLASS_DARK: Palette = Palette {
     is_dark: true,
-    bg: rgb(0x0D, 0x11, 0x17),
-    sidebar_bg: rgb(0x01, 0x04, 0x09),
-    card_bg: rgb(0x16, 0x1B, 0x22),
-    card_border: rgb(0x30, 0x36, 0x3D),
-    divider: rgb(0x21, 0x26, 0x2D),
-    input_bg: rgb(0x0D, 0x11, 0x17),
-    surface: rgb(0x21, 0x26, 0x2D),
-    surface_hover: rgb(0x30, 0x36, 0x3D),
-    accent: rgb(0x2F, 0x81, 0xF7),
-    accent_text: rgb(0x58, 0xA6, 0xFF),
-    accent_bg: rgb(0x17, 0x25, 0x3B),
-    accent_fg: rgb(0xFF, 0xFF, 0xFF),
-    chart: rgb(0x58, 0xA6, 0xFF),
-    chart_ram: rgb(0x8B, 0x94, 0x9E),
-    chart_gpu: rgb(0x3F, 0xB9, 0x50),
-    text_primary: rgb(0xE6, 0xED, 0xF3),
-    text_secondary: rgb(0x8B, 0x94, 0x9E),
-    text_dim: rgb(0x6E, 0x76, 0x81),
-    success: rgb(0x3F, 0xB9, 0x50),
-    success_bg: rgb(0x12, 0x26, 0x1E),
-    warning: rgb(0xD2, 0x99, 0x22),
-    warning_bg: rgb(0x27, 0x20, 0x11),
-    danger: rgb(0xF8, 0x51, 0x49),
-    danger_bg: rgb(0x2D, 0x16, 0x19),
+    bg: rgb(0x05, 0x08, 0x0F),
+    sidebar_bg: rgb(0x0A, 0x10, 0x1C),
+    card_bg: rgb(0x12, 0x1B, 0x2C),
+    card_border: rgb(0x2E, 0x3D, 0x58),
+    divider: rgb(0x1D, 0x27, 0x3A),
+    input_bg: rgb(0x0B, 0x12, 0x20),
+    surface: rgb(0x18, 0x23, 0x38),
+    surface_hover: rgb(0x22, 0x31, 0x4C),
+    accent: rgb(0x55, 0xC8, 0xFF),
+    accent_text: rgb(0x86, 0xDD, 0xFF),
+    accent_bg: rgb(0x12, 0x2C, 0x44),
+    accent_fg: rgb(0x04, 0x12, 0x1C),
+    chart: rgb(0x5A, 0xD4, 0xFF),
+    chart_ram: rgb(0x9B, 0x8F, 0xFF),
+    chart_gpu: rgb(0x62, 0xE2, 0xBB),
+    text_primary: rgb(0xEE, 0xF4, 0xFF),
+    text_secondary: rgb(0x9D, 0xAE, 0xC8),
+    text_dim: rgb(0x6A, 0x7C, 0x99),
+    success: rgb(0x4A, 0xE0, 0x9A),
+    success_bg: rgb(0x10, 0x28, 0x22),
+    warning: rgb(0xFF, 0xC8, 0x57),
+    warning_bg: rgb(0x2D, 0x24, 0x12),
+    danger: rgb(0xFF, 0x7A, 0x8A),
+    danger_bg: rgb(0x30, 0x16, 0x1E),
     knob_off: Color32::WHITE,
     shadow_alpha: 0,
+    glow: rgb(0x7A, 0xD8, 0xFF),
+    glass: true,
 };
 
 pub fn palette(theme: UiTheme) -> Palette {
     match theme {
-        UiTheme::AntDesignLight => ANT_DESIGN_LIGHT,
-        UiTheme::ShadcnLight => SHADCN_LIGHT,
-        UiTheme::LinearDark => LINEAR_DARK,
-        UiTheme::GitHubDark => GITHUB_DARK,
+        UiTheme::LiquidGlassDark => LIQUID_GLASS_DARK,
+        UiTheme::PureWhite => PURE_WHITE,
+        UiTheme::PureBlack => PURE_BLACK,
     }
 }
 
@@ -235,43 +219,396 @@ pub fn gauge_color(ui: &egui::Ui, percent: f32) -> Color32 {
     }
 }
 
-pub fn card_frame(ui: &egui::Ui) -> egui::Frame {
+pub fn card_frame(ui: &egui::Ui) -> CardFrame {
     let p = current(ui.ctx());
-    let frame = egui::Frame::none()
-        .fill(p.card_bg)
+    let fill = if p.glass {
+        with_alpha(p.card_bg, 150)
+    } else {
+        p.card_bg
+    };
+    let border = if p.glass {
+        with_alpha(Color32::WHITE, 26)
+    } else {
+        p.card_border
+    };
+    let mut frame = egui::Frame::none()
+        .fill(fill)
         .rounding(Rounding::same(12.0))
         .inner_margin(egui::Margin::same(16.0))
-        .stroke(Stroke::new(1.0_f32, p.card_border));
-    if p.is_dark {
-        frame
-    } else {
-        frame.shadow(Shadow {
+        .stroke(Stroke::new(1.0_f32, border));
+    if !p.is_dark {
+        frame = frame.shadow(Shadow {
             offset: egui::vec2(0.0, 2.0),
             blur: 10.0,
             spread: 0.0,
             color: Color32::from_black_alpha(p.shadow_alpha),
-        })
+        });
+    }
+    CardFrame { frame, palette: p }
+}
+
+/// Card wrapper that adds hover glow and a flowing border highlight on top of
+/// the standard framed surface.
+pub struct CardFrame {
+    frame: egui::Frame,
+    palette: Palette,
+}
+
+impl CardFrame {
+    pub fn inner_margin(mut self, margin: egui::Margin) -> Self {
+        self.frame = self.frame.inner_margin(margin);
+        self
+    }
+
+    pub fn show<R>(
+        self,
+        ui: &mut egui::Ui,
+        add_contents: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> egui::InnerResponse<R> {
+        let response = self.frame.show(ui, add_contents);
+        let rect = response.response.rect;
+        let p = self.palette;
+        let hovered = ui.is_enabled() && ui.rect_contains_pointer(rect);
+        let glow_id = response.response.id.with("card_glow");
+        let glow = ui.ctx().animate_bool_with_time(glow_id, hovered, 0.18);
+        if glow > 0.01 {
+            let time = ui.ctx().input(|i| i.time) as f32;
+            let flow = if hovered { Some((time * 0.55) % 1.0) } else { None };
+            paint_glow_border(ui.painter(), rect, 12.0, p.glow, glow, flow);
+            ui.ctx().request_repaint();
+        } else if p.glass {
+            // Thin top highlight reads as a glass edge.
+            ui.painter().line_segment(
+                [
+                    egui::pos2(rect.left() + 14.0, rect.top() + 1.0),
+                    egui::pos2(rect.right() - 14.0, rect.top() + 1.0),
+                ],
+                Stroke::new(1.0_f32, with_alpha(Color32::WHITE, 30)),
+            );
+        }
+        response
     }
 }
 
-pub fn primary_button(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
-    let p = current(ui.ctx());
-    egui::Button::new(
-        egui::RichText::new(text)
-            .size(14.0)
-            .strong()
-            .color(p.accent_fg),
-    )
-    .fill(p.accent)
-    .rounding(Rounding::same(8.0))
-    .min_size(egui::vec2(124.0, 40.0))
+/// Multi-layer stroke that reads as a soft outer glow, with an optional
+/// moving highlight segment along the top edge.
+pub fn paint_glow_border(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    rounding: f32,
+    color: Color32,
+    strength: f32,
+    flow: Option<f32>,
+) {
+    let strength = strength.clamp(0.0, 1.0);
+    let rounding = Rounding::same(rounding);
+    for (width, alpha) in [(5.0_f32, 18.0_f32), (2.5, 42.0), (1.0, 150.0)] {
+        painter.rect_stroke(
+            rect,
+            rounding,
+            Stroke::new(width, with_alpha(color, (alpha * strength) as u8)),
+        );
+    }
+    if let Some(progress) = flow {
+        let x = egui::lerp(rect.left() + 14.0..=rect.right() - 14.0, progress);
+        let half = (rect.width() * 0.16).max(18.0);
+        for (width, alpha) in [(6.0_f32, 30.0_f32), (2.5, 150.0)] {
+            painter.line_segment(
+                [
+                    egui::pos2((x - half).max(rect.left() + 2.0), rect.top() + 0.5),
+                    egui::pos2((x + half).min(rect.right() - 2.0), rect.top() + 0.5),
+                ],
+                Stroke::new(width, with_alpha(color, (alpha * strength) as u8)),
+            );
+        }
+    }
 }
 
-pub fn secondary_button(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
-    let p = current(ui.ctx());
-    egui::Button::new(egui::RichText::new(text).size(13.0).color(p.text_primary))
-        .rounding(Rounding::same(8.0))
-        .min_size(egui::vec2(110.0, 38.0))
+/// Ambient gradient backdrop and soft color orbs for translucent themes.
+/// Painted on the background layer so every panel shares one continuous scene.
+pub fn paint_backdrop(ctx: &egui::Context) {
+    let p = current(ctx);
+    if !p.glass {
+        return;
+    }
+    let rect = ctx.screen_rect();
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    let mut mesh = egui::Mesh::default();
+    let top_color = rgb(0x06, 0x0A, 0x13);
+    let bottom_color = rgb(0x0B, 0x14, 0x25);
+    let top = mesh.vertices.len() as u32;
+    mesh.colored_vertex(rect.left_top(), top_color);
+    let right_top = mesh.vertices.len() as u32;
+    mesh.colored_vertex(rect.right_top(), top_color);
+    let right_bottom = mesh.vertices.len() as u32;
+    mesh.colored_vertex(rect.right_bottom(), bottom_color);
+    let bottom = mesh.vertices.len() as u32;
+    mesh.colored_vertex(rect.left_bottom(), bottom_color);
+    mesh.add_triangle(top, right_top, right_bottom);
+    mesh.add_triangle(top, right_bottom, bottom);
+    painter.add(egui::Shape::mesh(mesh));
+    let time = ctx.input(|i| i.time) as f32;
+    let drift = (time * 0.15).sin() * 18.0;
+    paint_soft_orb(
+        &painter,
+        egui::pos2(
+            rect.left() + rect.width() * 0.14 + drift,
+            rect.top() + rect.height() * 0.08,
+        ),
+        rect.width().max(rect.height()) * 0.55,
+        rgb(0x22, 0x54, 0xA8),
+        88.0,
+    );
+    paint_soft_orb(
+        &painter,
+        egui::pos2(
+            rect.right() - rect.width() * 0.10 - drift,
+            rect.bottom() - rect.height() * 0.05,
+        ),
+        rect.width().max(rect.height()) * 0.48,
+        rgb(0x40, 0x30, 0x94),
+        74.0,
+    );
+    ctx.request_repaint_after(std::time::Duration::from_millis(200));
+}
+
+/// Radial gradient disc rendered as a triangle fan to avoid visible rings.
+fn paint_soft_orb(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    color: Color32,
+    center_alpha: f32,
+) {
+    const SEGMENTS: usize = 48;
+    let mut mesh = egui::Mesh::default();
+    let center_idx = mesh.vertices.len() as u32;
+    mesh.colored_vertex(center, with_alpha(color, center_alpha as u8));
+    let edge_color = with_alpha(color, 0);
+    for step in 0..=SEGMENTS {
+        let angle = step as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+        mesh.colored_vertex(
+            center + egui::vec2(angle.cos(), angle.sin()) * radius,
+            edge_color,
+        );
+    }
+    for step in 0..SEGMENTS {
+        mesh.add_triangle(center_idx, center_idx + 1 + step as u32, center_idx + 2 + step as u32);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Liquid-metal logo badge: animated gradient sheen over the accent fill.
+pub fn liquid_metal_badge(painter: &egui::Painter, rect: egui::Rect, rounding: f32, time: f32) {
+    let p = current(painter.ctx());
+    painter.rect_filled(rect, Rounding::same(rounding), p.accent);
+    let clip = painter.with_clip_rect(rect.shrink(1.0));
+    let phase = (time * 0.35).sin() * 0.5 + 0.5;
+    let band_center =
+        egui::lerp(rect.left() - rect.width() * 0.4..=rect.right() + rect.width() * 0.4, phase);
+    let band_width = rect.width() * 0.55;
+    let skew = rect.height() * 0.6;
+    for (offset, alpha) in [(-0.35_f32, 26.0_f32), (0.0, 52.0), (0.35, 22.0)] {
+        let cx = band_center + band_width * offset;
+        let color = with_alpha(Color32::WHITE, alpha as u8);
+        clip.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(cx - band_width * 0.5, rect.bottom()),
+                egui::pos2(cx + band_width * 0.5, rect.bottom()),
+                egui::pos2(cx + band_width * 0.5 + skew, rect.top()),
+                egui::pos2(cx - band_width * 0.5 + skew, rect.top()),
+            ],
+            color,
+            Stroke::NONE,
+        ));
+    }
+    paint_glow_border(painter, rect, rounding, p.glow, 0.65, None);
+    if p.glass {
+        painter
+            .ctx()
+            .request_repaint_after(std::time::Duration::from_millis(120));
+    }
+}
+
+pub fn primary_button(ui: &egui::Ui, text: &str) -> GlowButton {
+    GlowButton::new(ui, text, true)
+}
+
+pub fn secondary_button(ui: &egui::Ui, text: &str) -> GlowButton {
+    GlowButton::new(ui, text, false)
+}
+
+/// Button with hover shimmer, press feedback, glow and a click ripple.
+pub struct GlowButton {
+    text: String,
+    primary: bool,
+    min_size: egui::Vec2,
+    palette: Palette,
+}
+
+impl GlowButton {
+    fn new(ui: &egui::Ui, text: &str, primary: bool) -> Self {
+        let p = current(ui.ctx());
+        let min_size = if primary {
+            egui::vec2(124.0, 40.0)
+        } else {
+            egui::vec2(110.0, 40.0)
+        };
+        Self {
+            text: text.to_string(),
+            primary,
+            min_size,
+            palette: p,
+        }
+    }
+
+    pub fn min_size(mut self, size: egui::Vec2) -> Self {
+        self.min_size = size;
+        self
+    }
+}
+
+impl egui::Widget for GlowButton {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        let p = self.palette;
+        let enabled = ui.is_enabled();
+        let font = if self.primary {
+            egui::FontId::proportional(14.0)
+        } else {
+            egui::FontId::proportional(13.0)
+        };
+        let text_color = if !enabled {
+            p.text_dim
+        } else if self.primary {
+            p.accent_fg
+        } else {
+            p.text_primary
+        };
+        let galley = ui
+            .fonts(|fonts| fonts.layout_no_wrap(self.text.clone(), font.clone(), text_color));
+        let width = self
+            .min_size
+            .x
+            .max(galley.size().x + if self.primary { 28.0 } else { 24.0 });
+        let size = egui::vec2(width, self.min_size.y);
+        let sense = if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let (rect, response) = ui.allocate_exact_size(size, sense);
+        let id = response.id;
+        let hovered = enabled && response.hovered();
+        let pressed = enabled && response.is_pointer_button_down_on();
+        let hover = ui.ctx().animate_bool_with_time(id.with("hover"), hovered, 0.14);
+        let press = ui.ctx().animate_bool_with_time(id.with("press"), pressed, 0.07);
+        let draw_rect = rect.shrink(press * 1.2);
+        let rounding = Rounding::same(8.0);
+        let painter = ui.painter();
+        if self.primary {
+            let base = if enabled { p.accent } else { p.surface };
+            painter.rect_filled(draw_rect, rounding, base);
+            if hover > 0.01 {
+                painter.rect_filled(
+                    draw_rect,
+                    rounding,
+                    with_alpha(Color32::WHITE, (18.0 * hover) as u8),
+                );
+                paint_glow_border(painter, draw_rect, 8.0, p.glow, hover, None);
+            }
+        } else {
+            let fill = if enabled && hover > 0.5 {
+                p.surface_hover
+            } else {
+                p.surface
+            };
+            painter.rect_filled(draw_rect, rounding, fill);
+            let border = if hover > 0.01 {
+                lerp_color(p.card_border, p.glow, hover)
+            } else {
+                p.card_border
+            };
+            painter.rect_stroke(draw_rect, rounding, Stroke::new(1.0_f32, border));
+            if hover > 0.01 {
+                paint_glow_border(painter, draw_rect, 8.0, p.glow, hover * 0.7, None);
+            }
+        }
+        // Hover shimmer sweeping across the surface.
+        if hover > 0.01 && enabled {
+            let time = ui.ctx().input(|i| i.time) as f32;
+            let phase = ((time * 0.9) % 1.4) / 1.4;
+            let x = egui::lerp(
+                draw_rect.left() - draw_rect.width() * 0.3
+                    ..=draw_rect.right() + draw_rect.width() * 0.3,
+                phase,
+            );
+            let band = (draw_rect.width() * 0.35).max(24.0);
+            let clip = painter.with_clip_rect(draw_rect.shrink(1.0));
+            clip.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(x - band * 0.5, draw_rect.bottom()),
+                    egui::pos2(x + band * 0.5, draw_rect.bottom()),
+                    egui::pos2(x + band * 0.5 + draw_rect.height() * 0.5, draw_rect.top()),
+                    egui::pos2(x - band * 0.5 + draw_rect.height() * 0.5, draw_rect.top()),
+                ],
+                with_alpha(Color32::WHITE, (22.0 * hover) as u8),
+                Stroke::NONE,
+            ));
+            ui.ctx().request_repaint();
+        }
+        // Ripple on click.
+        let ripple_id = id.with(("ripple", &self.text));
+        if response.clicked() && enabled {
+            let now = ui.ctx().input(|i| i.time);
+            let origin = response
+                .interact_pointer_pos()
+                .map(|pos| pos - rect.min)
+                .unwrap_or_else(|| rect.size() * 0.5);
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(ripple_id, (now, origin)));
+        }
+        if enabled {
+            if let Some((started, origin)) =
+                ui.ctx().data(|data| data.get_temp::<(f64, egui::Vec2)>(ripple_id))
+            {
+                let elapsed = (ui.ctx().input(|i| i.time) - started) as f32;
+                const RIPPLE_DURATION: f32 = 0.45;
+                if elapsed >= 0.0 && elapsed < RIPPLE_DURATION {
+                    let t = elapsed / RIPPLE_DURATION;
+                    let max_radius = (size.x.max(size.y) * 0.9).max(24.0);
+                    let radius = max_radius * ease_out_cubic(t);
+                    let alpha = (70.0 * (1.0 - t)) as u8;
+                    let clip = painter.with_clip_rect(draw_rect);
+                    clip.circle_filled(rect.min + origin, radius, with_alpha(Color32::WHITE, alpha));
+                    ui.ctx().request_repaint();
+                } else if elapsed >= RIPPLE_DURATION {
+                    ui.ctx()
+                        .data_mut(|data| data.remove::<(f64, egui::Vec2)>(ripple_id));
+                }
+            }
+        }
+        let text_pos = draw_rect.center() - galley.size() * 0.5;
+        painter.galley(text_pos, galley, text_color);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &self.text)
+        });
+        response
+    }
+}
+
+pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    Color32::from_rgba_unmultiplied(
+        egui::lerp(a.r() as f32..=b.r() as f32, t) as u8,
+        egui::lerp(a.g() as f32..=b.g() as f32, t) as u8,
+        egui::lerp(a.b() as f32..=b.b() as f32, t) as u8,
+        egui::lerp(a.a() as f32..=b.a() as f32, t) as u8,
+    )
+}
+
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
 }
 
 pub fn apply(ctx: &egui::Context, ui_theme: UiTheme) {
@@ -373,6 +710,16 @@ pub fn apply(ctx: &egui::Context, ui_theme: UiTheme) {
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
     visuals.widgets.open.bg_fill = p.surface;
     visuals.widgets.open.weak_bg_fill = p.surface;
+    if p.glass {
+        visuals.window_fill = with_alpha(p.card_bg, 238);
+        visuals.extreme_bg_color = with_alpha(p.input_bg, 190);
+        visuals.widgets.inactive.weak_bg_fill = with_alpha(p.surface, 170);
+        visuals.widgets.inactive.bg_fill = visuals.widgets.inactive.weak_bg_fill;
+        visuals.widgets.hovered.weak_bg_fill = with_alpha(p.surface_hover, 210);
+        visuals.widgets.hovered.bg_fill = visuals.widgets.hovered.weak_bg_fill;
+        visuals.widgets.open.weak_bg_fill = with_alpha(p.surface, 220);
+        visuals.widgets.open.bg_fill = visuals.widgets.open.weak_bg_fill;
+    }
     style.spacing.item_spacing = egui::vec2(10.0, 10.0);
     style.spacing.button_padding = egui::vec2(12.0, 8.0);
     style.spacing.interact_size.y = 34.0;

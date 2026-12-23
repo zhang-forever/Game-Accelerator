@@ -28,7 +28,7 @@ const DISK_CHART_MIN_SCALE_MB_S: f32 = 10.0;
 const NET_CHART_MIN_SCALE_KB_S: f32 = 64.0;
 
 pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
-    const CARD_GAP: f32 = 14.0;
+    const CARD_GAP: f32 = 16.0;
     egui::ScrollArea::vertical()
         .id_salt("overview_content")
         .auto_shrink([false, false])
@@ -115,6 +115,7 @@ fn session_card(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mut egui
                     } else {
                         ("选择游戏后开始".to_string(), p.text_secondary, p.surface)
                     };
+                    widgets::activity_orb(ui, fg, active || app.is_boosting || app.is_restoring, 14.0);
                     widgets::pill_badge(ui, &status, fg, bg);
                     if custom_profile {
                         widgets::pill_badge(ui, "已自定义", p.accent_text, p.accent_bg);
@@ -130,7 +131,7 @@ fn session_card(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mut egui
                     } else {
                         "准备好，开始游戏"
                     })
-                    .size(22.0)
+                    .size(24.0)
                     .strong()
                     .color(p.text_primary),
                 );
@@ -261,7 +262,7 @@ fn session_card(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mut egui
             if let Some(time) = &app.last_boost_time {
                 ui.label(
                     egui::RichText::new(format!("上次操作 · {time}"))
-                        .size(11.5)
+                        .size(12.0)
                         .color(p.text_secondary),
                 );
             }
@@ -339,7 +340,7 @@ fn preset_pill(
 }
 
 fn metric_row(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mut egui::Ui) {
-    const CARD_GAP: f32 = 14.0;
+    const CARD_GAP: f32 = 16.0;
     let previous_spacing = ui.spacing().item_spacing.x;
     ui.spacing_mut().item_spacing.x = CARD_GAP;
     ui.columns(4, |cols| {
@@ -507,7 +508,7 @@ fn telemetry_card(stats: &SystemStats, ui: &mut egui::Ui) {
             TelemetryTab::Threads => {
                 ui.label(
                     egui::RichText::new(&stats.cpu_name)
-                        .size(11.5)
+                        .size(12.0)
                         .color(p.text_secondary),
                 );
                 egui::ScrollArea::vertical()
@@ -539,7 +540,7 @@ fn telemetry_card(stats: &SystemStats, ui: &mut egui::Ui) {
                                                         "线程 {:02}",
                                                         row * 2 + column + 1
                                                     ))
-                                                    .size(11.5)
+                                                    .size(12.0)
                                                     .color(p.text_secondary),
                                                 );
                                                 ui.with_layout(
@@ -691,7 +692,7 @@ fn series_header(ui: &mut egui::Ui, label: &str, value_text: &str, peak_text: &s
             );
             ui.label(
                 egui::RichText::new(peak_text)
-                    .size(11.5)
+                    .size(12.0)
                     .color(p.text_secondary),
             );
         });
@@ -701,7 +702,7 @@ fn series_header(ui: &mut egui::Ui, label: &str, value_text: &str, peak_text: &s
 fn tab_pill(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
     let p = theme::current(ui.ctx());
     ui.add(
-        egui::Button::new(egui::RichText::new(label).size(11.5).color(if selected {
+        egui::Button::new(egui::RichText::new(label).size(12.0).color(if selected {
             p.accent_text
         } else {
             p.text_secondary
@@ -792,7 +793,7 @@ fn system_status_card(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mu
                 "{:.1} / {:.1} GB",
                 stats.ram_used_gb, stats.ram_total_gb
             ))
-            .size(11.5)
+            .size(12.0)
             .color(p.text_secondary),
         );
         ui.add_space(1.0);
@@ -804,7 +805,7 @@ fn system_status_card(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mu
                     "{} / {} MB",
                     stats.gpu_mem_used_mb, stats.gpu_mem_total_mb
                 ))
-                .size(11.5)
+                .size(12.0)
                 .color(p.text_secondary),
             );
         } else if stats.gpu_detected || stats.gpu_available {
@@ -831,7 +832,7 @@ fn system_status_card(app: &mut GameAcceleratorApp, stats: &SystemStats, ui: &mu
         ui.add(
             egui::Label::new(
                 egui::RichText::new(&summary)
-                    .size(11.5)
+                    .size(12.0)
                     .color(p.text_secondary),
             )
             .truncate(),

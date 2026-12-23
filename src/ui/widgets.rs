@@ -1,10 +1,11 @@
 use super::{icons, theme};
+use egui::Color32;
 use std::collections::VecDeque;
 
 pub fn section_header(ui: &mut egui::Ui, title: &str) {
     ui.label(
         egui::RichText::new(title)
-            .size(15.0)
+            .size(16.0)
             .strong()
             .color(theme::current(ui.ctx()).text_primary),
     );
@@ -22,7 +23,7 @@ pub fn tinted_notice(ui: &mut egui::Ui, message: &str, fg: egui::Color32, bg: eg
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(message.trim_start_matches(['✓', '⚠', ' ']))
-                        .size(12.5)
+                        .size(13.0)
                         .color(fg),
                 );
             });
@@ -57,7 +58,7 @@ pub fn pill_badge(ui: &mut egui::Ui, text: &str, fg: egui::Color32, bg: egui::Co
         .rounding(egui::Rounding::same(6.0))
         .inner_margin(egui::Margin::symmetric(8.0, 4.0))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(11.5).color(fg));
+            ui.label(egui::RichText::new(text).size(12.0).color(fg));
         });
 }
 
@@ -131,17 +132,17 @@ pub fn metric_card(
         ui.add_space(2.0);
         ui.label(
             egui::RichText::new(value)
-                .size(25.0)
+                .size(26.0)
                 .strong()
                 .color(p.text_primary),
         );
         // Reserve a stable two-line detail area so every metric card in the
         // row keeps the same height regardless of optional readings.
         ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), 36.0),
+            egui::vec2(ui.available_width(), 32.0),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
-                ui.set_min_height(36.0);
+                ui.set_min_height(32.0);
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(detail)
@@ -168,8 +169,9 @@ pub fn metric_card(
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
         }
     });
+    let rect = inner.response.rect;
     ui.interact(
-        inner.response.rect,
+        rect,
         ui.id().with(("metric_card", label)),
         egui::Sense::click(),
     )
@@ -213,7 +215,6 @@ pub fn sparkline_with_min_scale(
         ],
         egui::Stroke::new(1.0_f32, p.divider),
     );
-    let area_fill = theme::with_alpha(color, if p.is_dark { 38 } else { 28 });
 
     let usable = rect.shrink2(egui::vec2(3.0, 3.0));
     if !usable.is_positive() {
@@ -251,9 +252,10 @@ pub fn sparkline_with_min_scale(
     if points.is_empty() {
         return;
     }
+    let time = ui.ctx().input(|i| i.time) as f32;
+    let pulse = ((time * 3.2).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+    let dot_color = color;
     if points.len() == 1 {
-        // A single sample renders as a full-width baseline with the endpoint
-        // dot on the right until more history arrives.
         let y = points[0].y;
         if y < usable.bottom() {
             painter.add(egui::Shape::convex_polygon(
@@ -263,7 +265,7 @@ pub fn sparkline_with_min_scale(
                     egui::pos2(usable.right(), usable.bottom()),
                     egui::pos2(usable.left(), usable.bottom()),
                 ],
-                area_fill,
+                theme::with_alpha(color, if p.is_dark { 48 } else { 34 }),
                 egui::Stroke::NONE,
             ));
         }
@@ -271,47 +273,154 @@ pub fn sparkline_with_min_scale(
             [egui::pos2(usable.left(), y), egui::pos2(usable.right(), y)],
             egui::Stroke::new(1.8_f32, color),
         );
-        painter.circle_filled(egui::pos2(usable.right(), y), 2.4, color);
+        paint_endpoint_dot(painter, egui::pos2(usable.right(), y), dot_color, pulse);
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(200));
         return;
     }
-    let last = points.last().copied();
-    // Fill each segment separately so dips between peaks stay concave.
-    for pair in points.windows(2) {
+    let curve = smooth_curve(&points, usable);
+    // Gradient area fill built from per-segment quads.
+    let top_alpha = if p.is_dark { 36.0_f32 } else { 30.0 };
+    let mut mesh = egui::Mesh::default();
+    for pair in curve.windows(2) {
         let (a, b) = (pair[0], pair[1]);
-        painter.add(egui::Shape::convex_polygon(
-            vec![
-                a,
-                b,
-                egui::pos2(b.x, usable.bottom()),
-                egui::pos2(a.x, usable.bottom()),
-            ],
-            area_fill,
-            egui::Stroke::NONE,
-        ));
+        let top_a = mesh.vertices.len() as u32;
+        mesh.colored_vertex(a, theme::with_alpha(color, top_alpha as u8));
+        let top_b = mesh.vertices.len() as u32;
+        mesh.colored_vertex(b, theme::with_alpha(color, top_alpha as u8));
+        let bottom_a = mesh.vertices.len() as u32;
+        mesh.colored_vertex(
+            egui::pos2(a.x, usable.bottom()),
+            theme::with_alpha(color, 0),
+        );
+        let bottom_b = mesh.vertices.len() as u32;
+        mesh.colored_vertex(
+            egui::pos2(b.x, usable.bottom()),
+            theme::with_alpha(color, 0),
+        );
+        mesh.add_triangle(top_a, top_b, bottom_b);
+        mesh.add_triangle(top_a, bottom_b, bottom_a);
     }
-    painter.add(egui::Shape::line(points, egui::Stroke::new(1.8_f32, color)));
-    if let Some(last) = last {
-        painter.circle_filled(last, 2.4, color);
+    painter.add(egui::Shape::mesh(mesh));
+    // Soft glow under the main stroke.
+    painter.add(egui::Shape::line(
+        curve.clone(),
+        egui::Stroke::new(5.0_f32, theme::with_alpha(color, if p.is_dark { 14 } else { 12 })),
+    ));
+    painter.add(egui::Shape::line(curve, egui::Stroke::new(1.8_f32, color)));
+    if let Some(last) = points.last().copied() {
+        paint_endpoint_dot(painter, last, dot_color, pulse);
     }
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(200));
+}
+
+fn paint_endpoint_dot(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    color: egui::Color32,
+    pulse: f32,
+) {
+    painter.circle_filled(
+        center,
+        5.0 + 3.0 * pulse,
+        theme::with_alpha(color, (34.0 * (1.0 - pulse * 0.6)) as u8),
+    );
+    painter.circle_filled(center, 2.4, color);
+}
+
+/// Catmull-Rom interpolation keeps the curve smooth without overshooting the
+/// chart bounds.
+fn smooth_curve(points: &[egui::Pos2], usable: egui::Rect) -> Vec<egui::Pos2> {
+    if points.len() < 3 {
+        return points.to_vec();
+    }
+    const SUBDIVISIONS: usize = 6;
+    let mut out = Vec::with_capacity(points.len() * SUBDIVISIONS);
+    for index in 0..points.len() - 1 {
+        let p0 = if index == 0 { points[0] } else { points[index - 1] };
+        let p1 = points[index];
+        let p2 = points[index + 1];
+        let p3 = if index + 2 < points.len() {
+            points[index + 2]
+        } else {
+            points[index + 1]
+        };
+        for step in 0..SUBDIVISIONS {
+            let t = step as f32 / SUBDIVISIONS as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let y = 0.5
+                * ((2.0 * p1.y)
+                    + (-p0.y + p2.y) * t
+                    + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
+                    + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
+            let x = egui::lerp(p1.x..=p2.x, t);
+            out.push(egui::pos2(x, y.clamp(usable.top(), usable.bottom())));
+        }
+    }
+    if let Some(last) = points.last() {
+        out.push(*last);
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+struct ToggleSpring {
+    value: f32,
+    velocity: f32,
+    last_time: f64,
 }
 
 pub fn toggle_switch_response(ui: &mut egui::Ui, on: bool) -> egui::Response {
     let p = theme::current(ui.ctx());
     let (rect, response) = ui.allocate_exact_size(egui::vec2(40.0, 24.0), egui::Sense::click());
-    let on = ui.ctx().animate_bool(response.id, on);
+    let now = ui.ctx().input(|i| i.time);
+    let target = if on { 1.0 } else { 0.0 };
+    let mut state = ui
+        .ctx()
+        .data(|data| data.get_temp::<ToggleSpring>(response.id))
+        .unwrap_or(ToggleSpring {
+            value: target,
+            velocity: 0.0,
+            last_time: now,
+        });
+    let dt = (now - state.last_time).clamp(0.0, 0.05) as f32;
+    state.last_time = now;
+    // Semi-implicit spring with slight overshoot for the jelly knob.
+    const STIFFNESS: f32 = 420.0;
+    const DAMPING: f32 = 20.0;
+    let steps = ((dt / 0.004).ceil() as usize).clamp(1, 16);
+    let h = dt / steps as f32;
+    for _ in 0..steps {
+        let force = (target - state.value) * STIFFNESS - state.velocity * DAMPING;
+        state.velocity += force * h;
+        state.value += state.velocity * h;
+    }
+    if (state.value - target).abs() < 0.001 && state.velocity.abs() < 0.01 {
+        state.value = target;
+        state.velocity = 0.0;
+    } else {
+        ui.ctx().request_repaint();
+    }
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(response.id, state));
+    let t = state.value.clamp(0.0, 1.0);
     let off_track = if p.is_dark {
         p.surface_hover
     } else {
         egui::Color32::from_rgb(0xD4, 0xD4, 0xD8)
     };
-    let color = if on > 0.5 { p.accent } else { off_track };
+    let color = theme::lerp_color(off_track, p.accent, t);
     ui.painter()
         .rect_filled(rect, egui::Rounding::same(12.0), color);
-    let x = egui::lerp(rect.left() + 12.0..=rect.right() - 12.0, on);
-    let knob_color = if on > 0.5 { p.accent_fg } else { p.knob_off };
-    let knob_center = egui::pos2(x, rect.center().y);
-    ui.painter().circle_filled(knob_center, 8.0, knob_color);
-    if !p.is_dark && on <= 0.5 {
+    let knob_x = egui::lerp(rect.left() + 12.0..=rect.right() - 12.0, state.value);
+    let knob_color = theme::lerp_color(p.knob_off, p.accent_fg, t);
+    let knob_center = egui::pos2(knob_x, rect.center().y);
+    let stretch = (state.velocity.abs() * 0.55).min(1.3);
+    ui.painter()
+        .circle_filled(knob_center, 8.0 + stretch, knob_color);
+    if !p.is_dark && t < 0.5 {
         ui.painter().circle_stroke(
             knob_center,
             8.0,
@@ -345,7 +454,7 @@ pub fn toggle_row(ui: &mut egui::Ui, title: &str, description: &str, on: bool) -
                 if has_description {
                     ui.label(
                         egui::RichText::new(description)
-                            .size(12.5)
+                            .size(13.0)
                             .color(p.text_primary),
                     );
                 }
@@ -383,7 +492,7 @@ pub fn setting_row(
     if !description.trim().is_empty() {
         ui.label(
             egui::RichText::new(description)
-                .size(12.5)
+                .size(13.0)
                 .color(p.text_primary),
         );
     }
@@ -398,4 +507,40 @@ pub fn setting_row(
         }
     });
     choice
+}
+
+/// Animated orb with orbiting particles used for active or busy states.
+pub fn activity_orb(ui: &mut egui::Ui, color: egui::Color32, active: bool, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let painter = ui.painter();
+    let center = rect.center();
+    let radius = size * 0.28;
+    let time = ui.ctx().input(|i| i.time) as f32;
+    let pulse = if active {
+        ((time * 2.4).sin() * 0.5 + 0.5).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    painter.circle_filled(
+        center,
+        radius * 1.9,
+        theme::with_alpha(color, (26.0 + 18.0 * pulse) as u8),
+    );
+    painter.circle_filled(center, radius, color);
+    painter.circle_filled(
+        center,
+        radius * 0.45,
+        theme::with_alpha(Color32::WHITE, 190),
+    );
+    if active {
+        for index in 0..3 {
+            let angle = time * 2.6 + index as f32 * std::f32::consts::TAU / 3.0;
+            let orbit = radius * 1.65;
+            let pos = center + egui::vec2(angle.cos(), angle.sin()) * orbit;
+            let alpha = (120.0 + 100.0 * (index as f32 * 0.3 + pulse * 0.4).sin()) as u8;
+            painter.circle_filled(pos, size * 0.07, theme::with_alpha(color, alpha));
+        }
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(50));
+    }
 }

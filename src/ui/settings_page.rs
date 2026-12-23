@@ -22,7 +22,7 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
         ui.add_space(8.0);
     }
     // Keep save controls visible while the preference cards scroll.
-    let footer_height = 58.0
+    let footer_height = 78.0
         + app.settings_status.as_ref().map_or(0.0, |message| {
             ui.painter()
                 .layout(
@@ -260,16 +260,25 @@ pub fn show(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
             ui.add_space(4.0);
         });
 
-    ui.add_space(12.0);
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(10.0);
     ui.horizontal_wrapped(|ui| {
-        if ui.add(theme::primary_button(ui, "保存设置")).clicked() {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        if ui
+            .add(theme::primary_button(ui, "保存设置").min_size(egui::vec2(124.0, 40.0)))
+            .clicked()
+        {
             if app.config_load_failed {
                 app.overwrite_config_with_backup();
             } else {
                 app.save_config();
             }
         }
-        if ui.add(theme::secondary_button(ui, "恢复默认")).clicked() {
+        if ui
+            .add(theme::secondary_button(ui, "恢复默认").min_size(egui::vec2(124.0, 40.0)))
+            .clicked()
+        {
             app.config = crate::config::AppConfig::default();
             theme::apply(ui.ctx(), app.config.ui_theme);
             app.sync_process_list_flags();
@@ -340,7 +349,7 @@ fn hardware_card(ui: &mut egui::Ui, stats: &crate::monitor::SystemStats) {
         if !has_data {
             ui.label(
                 egui::RichText::new("正在检测本机硬件…")
-                    .size(12.5)
+                    .size(13.0)
                     .color(p.text_secondary),
             );
             return;
@@ -349,7 +358,7 @@ fn hardware_card(ui: &mut egui::Ui, stats: &crate::monitor::SystemStats) {
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new("处理器")
-                    .size(12.5)
+                    .size(13.0)
                     .color(p.text_secondary),
             );
             ui.label(
@@ -358,7 +367,7 @@ fn hardware_card(ui: &mut egui::Ui, stats: &crate::monitor::SystemStats) {
                 } else {
                     &stats.cpu_name
                 })
-                .size(12.5)
+                .size(13.0)
                 .color(p.text_primary),
             );
             if stats.cpu_cores > 0 || stats.cpu_threads > 0 {
@@ -376,12 +385,12 @@ fn hardware_card(ui: &mut egui::Ui, stats: &crate::monitor::SystemStats) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new("内存")
-                        .size(12.5)
+                        .size(13.0)
                         .color(p.text_secondary),
                 );
                 ui.label(
                     egui::RichText::new(format!("{:.1} GB", stats.ram_total_gb))
-                        .size(12.5)
+                        .size(13.0)
                         .color(p.text_primary),
                 );
             });
@@ -390,7 +399,7 @@ fn hardware_card(ui: &mut egui::Ui, stats: &crate::monitor::SystemStats) {
         ui.add_space(10.0);
         ui.label(
             egui::RichText::new("显卡")
-                .size(12.5)
+                .size(13.0)
                 .strong()
                 .color(p.text_primary),
         );
@@ -407,7 +416,7 @@ fn hardware_card(ui: &mut egui::Ui, stats: &crate::monitor::SystemStats) {
                         } else {
                             &gpu.name
                         })
-                        .size(12.5)
+                        .size(13.0)
                         .strong()
                         .color(p.text_primary),
                     );
@@ -436,7 +445,7 @@ fn hardware_card(ui: &mut egui::Ui, stats: &crate::monitor::SystemStats) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(&stats.gpu_name)
-                        .size(12.5)
+                        .size(13.0)
                         .strong()
                         .color(p.text_primary),
                 );
@@ -485,7 +494,7 @@ fn blacklist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     ui.horizontal_wrapped(|ui| {
         ui.label(
             egui::RichText::new(format!("清理名单 ({} 项)", total))
-                .size(12.5)
+                .size(13.0)
                 .strong()
                 .color(p.text_primary),
         );
@@ -753,7 +762,7 @@ fn whitelist_editor(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     ui.horizontal_wrapped(|ui| {
         ui.label(
             egui::RichText::new(format!("保护名单（用户白名单）({} 项)", total))
-                .size(12.5)
+                .size(13.0)
                 .strong()
                 .color(p.text_primary),
         );
@@ -966,7 +975,7 @@ fn detected_games_section(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     ui.horizontal_wrapped(|ui| {
         ui.label(
             egui::RichText::new("已检测到的游戏")
-                .size(12.5)
+                .size(13.0)
                 .strong()
                 .color(p.text_primary),
         );
@@ -1045,7 +1054,7 @@ fn detected_game_row(ui: &mut egui::Ui, game: &DetectedGame, selected: bool) -> 
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(&game.display_name)
-                        .size(12.5)
+                        .size(13.0)
                         .strong()
                         .color(p.text_primary),
                 );
@@ -1056,7 +1065,7 @@ fn detected_game_row(ui: &mut egui::Ui, game: &DetectedGame, selected: bool) -> 
             });
             let path_text = game.exe_path.display().to_string();
             ui.add(
-                egui::Label::new(egui::RichText::new(&path_text).size(11.5).color(p.text_dim))
+                egui::Label::new(egui::RichText::new(&path_text).size(12.0).color(p.text_dim))
                     .truncate(),
             )
             .on_hover_text(path_text);

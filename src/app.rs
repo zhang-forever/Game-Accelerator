@@ -868,20 +868,21 @@ impl GameAcceleratorApp {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let p = theme::current(ui.ctx());
         ui.horizontal(|ui| {
-            let left_width = (ui.available_width() - 385.0).max(140.0);
+            let left_width = (ui.available_width() - 360.0).max(140.0);
             ui.vertical(|ui| {
                 ui.set_width(left_width);
                 ui.set_max_width(left_width);
+                ui.spacing_mut().item_spacing.y = 4.0;
                 ui.label(
                     egui::RichText::new(self.current_page.title())
-                        .size(20.0)
+                        .size(22.0)
                         .strong()
                         .color(p.text_primary),
                 );
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(self.current_page.description())
-                            .size(12.5)
+                            .size(13.0)
                             .color(p.text_primary),
                     )
                     .truncate(),
@@ -912,9 +913,19 @@ impl GameAcceleratorApp {
                     }
                 }
 
+                let selector_fill = if p.glass {
+                    theme::with_alpha(p.surface, 150)
+                } else {
+                    p.surface
+                };
+                let selector_stroke = if p.glass {
+                    theme::with_alpha(egui::Color32::WHITE, 26)
+                } else {
+                    p.divider
+                };
                 egui::Frame::none()
-                    .fill(p.surface)
-                    .stroke(egui::Stroke::new(1.0_f32, p.divider))
+                    .fill(selector_fill)
+                    .stroke(egui::Stroke::new(1.0_f32, selector_stroke))
                     .rounding(egui::Rounding::same(8.0))
                     .inner_margin(egui::Margin::same(2.0))
                     .show(ui, |ui| {
@@ -960,9 +971,9 @@ impl GameAcceleratorApp {
                     });
             });
         });
-        ui.add_space(6.0);
-        ui.separator();
         ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(10.0);
     }
 }
 
@@ -1041,7 +1052,7 @@ fn startup_marker_banner(ui: &mut egui::Ui, marker: &session_ledger::ActiveMarke
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new(message).size(12.5).color(p.warning));
+                ui.label(egui::RichText::new(message).size(13.0).color(p.warning));
                 if ui.add(theme::secondary_button(ui, "知道了")).clicked() {
                     dismissed = true;
                 }
@@ -1170,14 +1181,21 @@ impl eframe::App for GameAcceleratorApp {
             }
         }
 
+        theme::paint_backdrop(ctx);
+        let sidebar_palette = theme::current(ctx);
+        let sidebar_fill = if sidebar_palette.glass {
+            theme::with_alpha(sidebar_palette.sidebar_bg, 140)
+        } else {
+            sidebar_palette.sidebar_bg
+        };
         egui::SidePanel::left("sidebar")
             .resizable(false)
             .show_separator_line(false)
-            .exact_width(196.0)
+            .exact_width(208.0)
             .frame(
                 egui::Frame::none()
-                    .fill(theme::current(ctx).sidebar_bg)
-                    .inner_margin(egui::Margin::symmetric(14.0, 24.0)),
+                    .fill(sidebar_fill)
+                    .inner_margin(egui::Margin::symmetric(16.0, 22.0)),
             )
             .show(ctx, |ui| {
                 if self.close_after_work || self.exit_ready {
@@ -1192,25 +1210,25 @@ impl eframe::App for GameAcceleratorApp {
                 );
                 ui.horizontal(|ui| {
                     let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
-                    ui.painter()
-                        .rect_filled(rect, egui::Rounding::same(10.0), p.accent);
+                        ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+                    let time = ui.ctx().input(|input| input.time) as f32;
+                    theme::liquid_metal_badge(ui.painter(), rect, 10.0, time);
                     crate::ui::icons::paint(
                         ui.painter(),
-                        rect.shrink(7.0),
+                        rect.shrink(8.0),
                         crate::ui::icons::Icon::AppLogo,
                         p.accent_fg,
                     );
                     ui.vertical(|ui| {
                         ui.label(
                             egui::RichText::new("游戏加速器")
-                                .size(16.0)
+                                .size(17.0)
                                 .strong()
                                 .color(p.text_primary),
                         );
                         ui.label(
                             egui::RichText::new("GAME ACCELERATOR")
-                                .size(10.5)
+                                .size(11.0)
                                 .color(p.text_secondary),
                         );
                     });
@@ -1231,7 +1249,7 @@ impl eframe::App for GameAcceleratorApp {
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.label(
                         egui::RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION")))
-                            .size(11.5)
+                            .size(12.0)
                             .color(p.text_secondary),
                     );
                     ui.add_space(10.0);
@@ -1249,11 +1267,12 @@ impl eframe::App for GameAcceleratorApp {
                                     ui.set_min_width((card_width - 24.0).max(10.0));
                                     ui.spacing_mut().item_spacing.y = 3.0;
                                     ui.horizontal(|ui| {
-                                        let (rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(7.0, 7.0),
-                                            egui::Sense::hover(),
+                                        crate::ui::widgets::activity_orb(
+                                            ui,
+                                            p.success,
+                                            self.session_active(),
+                                            12.0,
                                         );
-                                        ui.painter().circle_filled(rect.center(), 3.0, p.success);
                                         ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(if self.session_active() {
@@ -1264,7 +1283,7 @@ impl eframe::App for GameAcceleratorApp {
                                                 } else {
                                                     "资源监控运行中".to_string()
                                                 })
-                                                .size(11.5)
+                                                .size(12.0)
                                                 .color(p.text_secondary),
                                             )
                                             .truncate(),
@@ -1290,7 +1309,7 @@ impl eframe::App for GameAcceleratorApp {
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(detail)
-                                                .size(11.5)
+                                                .size(12.0)
                                                 .color(p.text_secondary),
                                         )
                                         .truncate(),
@@ -1301,11 +1320,17 @@ impl eframe::App for GameAcceleratorApp {
                 });
             });
 
+        let central_palette = theme::current(ctx);
+        let central_fill = if central_palette.glass {
+            egui::Color32::TRANSPARENT
+        } else {
+            central_palette.bg
+        };
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(theme::current(ctx).bg)
-                    .inner_margin(egui::Margin::symmetric(24.0, 16.0)),
+                    .fill(central_fill)
+                    .inner_margin(egui::Margin::symmetric(28.0, 20.0)),
             )
             .show(ctx, |ui| {
                 if self.close_after_work || self.exit_ready {
@@ -1391,25 +1416,37 @@ fn navigation_row(
     let p = theme::current(ui.ctx());
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), egui::Sense::click());
-    let background = if selected {
-        p.accent_bg
-    } else if response.hovered() {
-        p.surface
-    } else {
-        egui::Color32::TRANSPARENT
-    };
+    let selected_t = ui
+        .ctx()
+        .animate_bool_with_time(ui.id().with(("nav_selected", label)), selected, 0.18);
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(ui.id().with(("nav_hover", label)), response.hovered(), 0.12);
+    let hover_fill = theme::lerp_color(
+        egui::Color32::TRANSPARENT,
+        theme::with_alpha(p.surface, 255),
+        hover_t,
+    );
+    let background = theme::lerp_color(hover_fill, p.accent_bg, selected_t);
     ui.painter()
         .rect_filled(rect, egui::Rounding::same(8.0), background);
-    let color = if selected {
-        p.accent_text
-    } else {
-        p.text_secondary
-    };
-    if selected {
+    if selected_t > 0.01 {
+        theme::paint_glow_border(ui.painter(), rect, 8.0, p.glow, selected_t * 0.7, None);
+    }
+    let color = theme::lerp_color(
+        if hover_t > 0.01 {
+            theme::lerp_color(p.text_secondary, p.text_primary, hover_t)
+        } else {
+            p.text_secondary
+        },
+        p.accent_text,
+        selected_t,
+    );
+    if selected_t > 0.01 {
         ui.painter().rect_filled(
             egui::Rect::from_center_size(
                 egui::pos2(rect.left() + 2.0, rect.center().y),
-                egui::vec2(3.0, 20.0),
+                egui::vec2(3.0, 20.0 * selected_t),
             ),
             egui::Rounding::same(2.0),
             p.accent,

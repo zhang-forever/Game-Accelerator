@@ -341,7 +341,7 @@ fn show_session_record(ui: &mut egui::Ui, record: &crate::session_ledger::Sessio
         );
         ui.label(
             egui::RichText::new(format!("用时 {} 秒", record.duration_seconds))
-                .size(11.5)
+                .size(12.0)
                 .color(p.text_secondary),
         );
     });
@@ -351,7 +351,7 @@ fn show_session_record(ui: &mut egui::Ui, record: &crate::session_ledger::Sessio
     }
     ui.label(
         egui::RichText::new(detail)
-            .size(11.5)
+            .size(12.0)
             .color(p.text_secondary),
     );
     if !record.errors.is_empty() {
@@ -542,7 +542,7 @@ fn show_startup_items(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                                                                         egui::RichText::new(
                                                                             &item.name,
                                                                         )
-                                                                        .size(13.5)
+                                                                        .size(13.0)
                                                                         .strong()
                                                                         .color(p.text_primary),
                                                                     )

@@ -314,7 +314,7 @@ fn show_categories(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
     ui.add_space(6.0);
     ui.label(
         egui::RichText::new("关闭前会先确认程序名单，请先保存工作。")
-            .size(12.5)
+            .size(13.0)
             .color(p.text_primary),
     );
     ui.add_space(14.0);
@@ -370,7 +370,7 @@ fn show_categories(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
                                                 "主要程序：{}",
                                                 group.top_process_names.join(", ")
                                             ))
-                                            .size(11.5)
+                                            .size(12.0)
                                             .color(p.text_secondary),
                                         )
                                         .truncate(),
@@ -656,7 +656,7 @@ fn clean_list_button(ui: &egui::Ui, blacklisted: bool) -> egui::Button<'static> 
     } else {
         "+ 清理名单"
     };
-    egui::Button::new(egui::RichText::new(label).size(11.5).color(if blacklisted {
+    egui::Button::new(egui::RichText::new(label).size(12.0).color(if blacklisted {
         p.text_secondary
     } else {
         p.accent_text
@@ -1369,7 +1369,7 @@ fn show_advanced(app: &mut GameAcceleratorApp, ui: &mut egui::Ui) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(format!("已选择 {} 项", selected_count))
-                        .size(12.5)
+                        .size(13.0)
                         .strong()
                         .color(p.text_primary),
                 );
